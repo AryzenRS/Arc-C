@@ -8,25 +8,112 @@ bring "loader.ac"
 bring "lexer.ac"
 bring "ufcs.ac"
 bring "emitter.ac"
+bring "driver.ac"
 
 // ============================================================================
 // MAIN ENTRY
 // ============================================================================
 
+static void printUsage():
+   fprintf(stderr, "Usage: arcc <file.ac> [-o <out|out.c>] [--cc <compiler>] [c-flags...]\n")
+
 int main(int argc, char** argv):
    if argc < 2:
-      fprintf(stderr, "Usage: arcc <file.arcc>\n")
+      printUsage()
       return 1
 
-   char* bufferStart = loadWithBrings(argv[1])
+   const char* inputPath = null
+   const char* outputPath = null
+   const char* cliCompiler = null
+
+   char** extraFlags = malloc(sizeof(char*) * (size_t)argc)
+   if extraFlags == null:
+      fprintf(stderr, "Out of memory allocating CLI flags.\n")
+      return 1
+   int extraFlagCount = 0
+
+   for (int i = 1; i < argc; i++):
+      const char* arg = argv[i]
+      if strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0:
+         printUsage()
+         extraFlags.free()
+         return 0
+      else if strcmp(arg, "-o") == 0:
+         if i + 1 >= argc:
+            fprintf(stderr, "Missing output path after -o.\n")
+            extraFlags.free()
+            return 1
+         i += 1
+         outputPath = argv[i]
+      else if strcmp(arg, "--cc") == 0:
+         if i + 1 >= argc:
+            fprintf(stderr, "Missing compiler name after --cc.\n")
+            extraFlags.free()
+            return 1
+         i += 1
+         cliCompiler = argv[i]
+      else if inputPath == null && arg[0] != '-':
+         inputPath = arg
+      else:
+         extraFlags[extraFlagCount] = argv[i]
+         extraFlagCount += 1
+
+   if inputPath == null:
+      printUsage()
+      extraFlags.free()
+      return 1
+
+   char* bufferStart = loadWithBrings(inputPath)
    if bufferStart == null:
-      fprintf(stderr, "Failed to load file: %s\n", argv[1])
+      fprintf(stderr, "Failed to load file: %s\n", inputPath)
+      extraFlags.free()
       return 1
 
    LineList lines = tokenize(bufferStart)
    (&lines).transform()
-   (&lines).emitC(stdout)
+
+   /// Mode 1: Default output (<input>.c) or explicit .c target (-o foo.c)
+   if outputPath == null || endsWith(outputPath, ".c"):
+      char* ownedCPath = null
+      const char* targetCPath = outputPath
+      if targetCPath == null:
+         ownedCPath = deriveDefaultCPath(inputPath)
+         targetCPath = ownedCPath
+
+      bool ok = writeTranspiledC(&lines, targetCPath)
+      if ownedCPath != null:
+         ownedCPath.free()
+
+      (&lines).freeAll()
+      bufferStart.free()
+      extraFlags.free()
+      if !ok: return 1
+      return 0
+
+   /// Mode 2: Executable output (-o <exe>) via resolved C compiler
+   char* tempCPath = buildTempPath(outputPath, ".arcc.tmp.c")
+   char* tempObjPath = buildTempPath(outputPath, ".arcc.tmp.obj")
+
+   if !writeTranspiledC(&lines, tempCPath):
+      tempCPath.free()
+      tempObjPath.free()
+      (&lines).freeAll()
+      bufferStart.free()
+      extraFlags.free()
+      return 1
 
    (&lines).freeAll()
    bufferStart.free()
+
+   const char* compiler = resolveCCompiler(cliCompiler)
+   int ccStatus = invokeCCompiler(compiler, tempCPath, outputPath, tempObjPath, extraFlags, extraFlagCount)
+
+   remove(tempCPath)
+   remove(tempObjPath)
+   tempCPath.free()
+   tempObjPath.free()
+   extraFlags.free()
+
+   if ccStatus != 0:
+      return 1
    return 0

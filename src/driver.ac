@@ -1,0 +1,135 @@
+// ============================================================================
+// COMPILER-AGNOSTIC C DRIVER & OUTPUT HELPERS
+// ============================================================================
+
+static void TextBuffer*.appendStr(const char* str):
+   self.appendSlice(str, (int)strlen(str))
+
+static void TextBuffer*.appendQuoted(const char* str):
+   self.appendChar('"')
+   int len = (int)strlen(str)
+   for (int i = 0; i < len; i++):
+      if str[i] == '"':
+         self.appendChar('\\')
+      self.appendChar(str[i])
+   self.appendChar('"')
+
+static bool hasSpaces(const char* str):
+   int len = (int)strlen(str)
+   for (int i = 0; i < len; i++):
+      if str[i] == ' ' || str[i] == '\t': return true
+   return false
+
+static bool endsWith(const char* str, const char* suffix):
+   int strLen = (int)strlen(str)
+   int sufLen = (int)strlen(suffix)
+   if strLen < sufLen: return false
+   return memcmp(str + (strLen - sufLen), suffix, (size_t)sufLen) == 0
+
+static char* deriveDefaultCPath(const char* inputPath):
+   int len = (int)strlen(inputPath)
+   int lastSlash = -1
+   int lastDot = -1
+
+   for (int i = 0; i < len; i++):
+      if inputPath[i] == '/' || inputPath[i] == '\\':
+         lastSlash = i
+      else if inputPath[i] == '.':
+         lastDot = i
+
+   int stemLen = len
+   if lastDot > lastSlash:
+      stemLen = lastDot
+
+   char* outPath = malloc((size_t)(stemLen + 3))
+   if outPath == null:
+      fprintf(stderr, "Out of memory building output path.\n")
+      exit(1)
+
+   memcpy(outPath, inputPath, (size_t)stemLen)
+   memcpy(outPath + stemLen, ".c", 3)
+   return outPath
+
+static char* buildTempPath(const char* basePath, const char* suffix):
+   int len = (int)strlen(basePath)
+   int sufLen = (int)strlen(suffix)
+
+   char* tmpPath = malloc((size_t)(len + sufLen + 1))
+   if tmpPath == null:
+      fprintf(stderr, "Out of memory building temp path.\n")
+      exit(1)
+
+   memcpy(tmpPath, basePath, (size_t)len)
+   memcpy(tmpPath + len, suffix, (size_t)(sufLen + 1))
+   return tmpPath
+
+static const char* resolveCCompiler(const char* cliCompiler):
+   if cliCompiler != null && cliCompiler[0] != '\0':
+      return cliCompiler
+
+   const char* envCompiler = getenv("CC")
+   if envCompiler != null && envCompiler[0] != '\0':
+      return envCompiler
+
+   #if defined(_WIN32)
+   return "cl"
+   #else
+   return "cc"
+   #endif
+
+static bool isMSVCCompiler(const char* compilerPath):
+   int len = (int)strlen(compilerPath)
+   int baseStart = 0
+   for (int i = 0; i < len; i++):
+      if compilerPath[i] == '/' || compilerPath[i] == '\\':
+         baseStart = i + 1
+
+   const char* base = compilerPath + baseStart
+   int baseLen = len - baseStart
+   if sliceEquals(base, baseLen, "cl"): return true
+   if sliceEquals(base, baseLen, "cl.exe"): return true
+   if sliceEquals(base, baseLen, "CL"): return true
+   if sliceEquals(base, baseLen, "CL.EXE"): return true
+   return false
+
+static bool writeTranspiledC(LineList* lines, const char* cOutputPath):
+   FILE* outFile = fopen(cOutputPath, "wb")
+   if outFile == null:
+      perror(cOutputPath)
+      return false
+
+   lines.emitC(outFile)
+   outFile.fclose()
+   return true
+
+static int invokeCCompiler(const char* compiler, const char* tempCPath, const char* exeOutPath, const char* tempObjPath, char** extraFlags, int extraFlagCount):
+   TextBuffer cmd = makeTextBuffer()
+
+   if hasSpaces(compiler):
+      (&cmd).appendQuoted(compiler)
+   else:
+      (&cmd).appendStr(compiler)
+
+   if isMSVCCompiler(compiler):
+      (&cmd).appendStr(" /nologo ")
+      (&cmd).appendQuoted(tempCPath)
+      (&cmd).appendStr(" /Fe:")
+      (&cmd).appendQuoted(exeOutPath)
+      (&cmd).appendStr(" /Fo:")
+      (&cmd).appendQuoted(tempObjPath)
+   else:
+      (&cmd).appendChar(' ')
+      (&cmd).appendQuoted(tempCPath)
+      (&cmd).appendStr(" -o ")
+      (&cmd).appendQuoted(exeOutPath)
+
+   for (int i = 0; i < extraFlagCount; i++):
+      (&cmd).appendChar(' ')
+      if hasSpaces(extraFlags[i]):
+         (&cmd).appendQuoted(extraFlags[i])
+      else:
+         (&cmd).appendStr(extraFlags[i])
+
+   int status = system(cmd.data)
+   cmd.data.free()
+   return status
