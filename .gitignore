@@ -1,0 +1,15 @@
+# Compiled binaries and object files
+/arcc
+/a.out
+/arcc_v*
+*.o
+*.a
+*.dylib
+*.so
+*.dSYM/
+
+# Generated C output directory
+/out/
+
+# macOS metadata
+.DS_Store

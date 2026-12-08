@@ -1,0 +1,149 @@
+// ============================================================================
+// TYPES
+// ============================================================================
+
+typedef enum {
+   TOK_EOF = 0,
+   TOK_DOC_COMMENT,
+
+   // Opaque C passthrough
+   TOK_WORD,
+   TOK_LITERAL,
+   TOK_SYMBOL,
+
+   // Arc-C keywords we transform
+   TOK_KW_COND,
+   TOK_KW_NULL,
+   TOK_KW_FEAT,
+   TOK_KW_EXPORT,
+   TOK_KW_DEFER,
+   TOK_KW_OVERLOAD,
+
+   // Structural delimiters and Arc-C sigils
+   TOK_LPAREN,
+   TOK_RPAREN,
+   TOK_LBRACKET,
+   TOK_RBRACKET,
+   TOK_LBRACE,
+   TOK_RBRACE,
+   TOK_COLON,
+   TOK_DOT,
+   TOK_COMMA,
+   TOK_GT,
+   TOK_LT,
+   TOK_STAR,
+   TOK_AMP,
+   TOK_ASSIGN,
+} TokenType
+
+typedef struct {
+   TokenType type
+   const char* start
+   int length
+   bool spaceBefore
+} Token
+
+typedef struct {
+   int depth
+   int srcLine
+   bool isBlank
+   bool opensBlock
+   bool explicitBrace
+   Token* tokens
+   int count
+   int capacity
+} Line
+
+typedef struct {
+   Line* items
+   int count
+   int capacity
+} LineList
+
+typedef struct {
+   const char* cursor
+   int line
+   int indentWidth
+   int parenDepth
+} Lexer
+
+// Forward declarations
+char* loadInFile(const char* fileAddress)
+char* loadWithBrings(const char* entryFile)
+LineList tokenize(const char* bufferStart)
+void transform(LineList* self)
+void emitC(LineList* self, FILE* out)
+void freeAll(LineList* self)
+
+// ============================================================================
+// CONSTRUCTORS, LISTS, AND SLICE HELPERS
+// ============================================================================
+
+static Token makeToken(TokenType type, const char* start, int length, bool spaceBefore):
+   Token tok
+   tok.type = type
+   tok.start = start
+   tok.length = length
+   tok.spaceBefore = spaceBefore
+   return tok
+
+static Token makeSyntheticToken(TokenType type, const char* text, bool spaceBefore):
+   return makeToken(type, text, (int)strlen(text), spaceBefore)
+
+static Line makeLine(int depth, int srcLine, bool isBlank):
+   Line line
+   line.depth = depth
+   line.srcLine = srcLine
+   line.isBlank = isBlank
+   line.opensBlock = false
+   line.explicitBrace = false
+   line.tokens = null
+   line.count = 0
+   line.capacity = 0
+   return line
+
+static bool sliceEquals(const char* start, int length, const char* word):
+   int wordLen = (int)strlen(word)
+   return length == wordLen && memcmp(start, word, (size_t)wordLen) == 0
+
+static void Line*.addToken(Token tok):
+   if self->count >= self->capacity:
+      if self->capacity == 0:
+         self->capacity = 16
+      else:
+         self->capacity = self->capacity * 2
+
+      size_t bytes = sizeof(Token) * (size_t)self->capacity
+      self->tokens = realloc(self->tokens, bytes)
+      if self->tokens == null:
+         fprintf(stderr, "Out of memory growing line tokens.\n")
+         exit(1)
+
+   self->tokens[self->count] = tok
+   self->count += 1
+
+static void LineList*.addLine(Line line):
+   if self->count >= self->capacity:
+      if self->capacity == 0:
+         self->capacity = 64
+      else:
+         self->capacity = self->capacity * 2
+
+      size_t bytes = sizeof(Line) * (size_t)self->capacity
+      self->items = realloc(self->items, bytes)
+      if self->items == null:
+         fprintf(stderr, "Out of memory growing line list.\n")
+         exit(1)
+
+   self->items[self->count] = line
+   self->count += 1
+
+void LineList*.freeAll():
+   for (int i = 0; i < self->count; i++):
+      self->items[i].tokens.free()
+
+   self->items.free()
+   self->items = null
+   self->count = 0
+   self->capacity = 0
+   

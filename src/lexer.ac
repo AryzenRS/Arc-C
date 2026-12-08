@@ -1,0 +1,262 @@
+// ============================================================================
+// CHARACTER AND TOKEN CLASSIFICATION HELPERS
+// ============================================================================
+
+static bool isAlpha(char c):
+   if c >= 'a' && c <= 'z': return true
+   if c >= 'A' && c <= 'Z': return true
+   return false
+
+static bool isDigit(char c):
+   return c >= '0' && c <= '9'
+
+static bool isWordChar(char c):
+   return isAlpha(c) || isDigit(c) || c == '_'
+
+static TokenType classifyWord(const char* start, int length):
+   if sliceEquals(start, length, "if"): return TOK_KW_COND
+   if sliceEquals(start, length, "while"): return TOK_KW_COND
+   if sliceEquals(start, length, "switch"): return TOK_KW_COND
+   if sliceEquals(start, length, "null"): return TOK_KW_NULL
+   if sliceEquals(start, length, "feat"): return TOK_KW_FEAT
+   if sliceEquals(start, length, "Feat"): return TOK_KW_FEAT
+   if sliceEquals(start, length, "export"): return TOK_KW_EXPORT
+   if sliceEquals(start, length, "defer"): return TOK_KW_DEFER
+   if sliceEquals(start, length, "overload"): return TOK_KW_OVERLOAD
+   return TOK_WORD
+
+static Token Lexer*.nextTokenOnLine(bool spaceBefore):
+   const char* start = self->cursor
+   char c = *self->cursor
+
+   /// Capture doc comments so they carry over to .c and .h
+   if c == '/' && self->cursor[1] == '/' && self->cursor[2] == '/':
+      while *self->cursor != '\n' && *self->cursor != '\0':
+         self->cursor += 1
+      int length = (int)(self->cursor - start)
+      return makeToken(TOK_DOC_COMMENT, start, length, spaceBefore)
+
+   /// Words and Arc-C keywords
+   if isAlpha(c) || c == '_':
+      while isWordChar(*self->cursor):
+         self->cursor += 1
+      int length = (int)(self->cursor - start)
+      TokenType type = classifyWord(start, length)
+      return makeToken(type, start, length, spaceBefore)
+
+   /// Numbers
+   if isDigit(c):
+      while isWordChar(*self->cursor) || *self->cursor == '.':
+         self->cursor += 1
+      int length = (int)(self->cursor - start)
+      return makeToken(TOK_LITERAL, start, length, spaceBefore)
+
+   /// String and char literals
+   if c == '"' || c == '\'':
+      char quote = c
+      self->cursor += 1
+      while *self->cursor != '\0' && *self->cursor != quote:
+         if *self->cursor == '\\' && self->cursor[1] != '\0':
+            self->cursor += 1
+         if *self->cursor == '\n':
+            self->line += 1
+         self->cursor += 1
+
+      if *self->cursor == quote:
+         self->cursor += 1
+
+      int length = (int)(self->cursor - start)
+      return makeToken(TOK_LITERAL, start, length, spaceBefore)
+
+   /// Two-character symbols containing Arc-C sigils
+   char next = self->cursor[1]
+   if ((c == ':' && next == ':') || (c == '-' && next == '>') || (c == '>' && next == '=') || (c == '<' && next == '=') || (c == '>' && next == '>') || (c == '<' && next == '<')):
+      self->cursor += 2
+      return makeToken(TOK_SYMBOL, start, 2, spaceBefore)
+
+   /// Single-character delimiters, sigils, and generic C symbols
+   self->cursor += 1
+   TokenType type = TOK_SYMBOL
+
+   if c == '(':
+      self->parenDepth += 1
+      type = TOK_LPAREN
+   else if c == ')':
+      if self->parenDepth > 0:
+         self->parenDepth -= 1
+      type = TOK_RPAREN
+   else if c == '[':
+      self->parenDepth += 1
+      type = TOK_LBRACKET
+   else if c == ']':
+      if self->parenDepth > 0:
+         self->parenDepth -= 1
+      type = TOK_RBRACKET
+   else if c == '{':
+      type = TOK_LBRACE
+   else if c == '}':
+      type = TOK_RBRACE
+   else if c == ':':
+      type = TOK_COLON
+   else if c == '.':
+      type = TOK_DOT
+   else if c == ',':
+      type = TOK_COMMA
+   else if c == '>':
+      type = TOK_GT
+   else if c == '<':
+      type = TOK_LT
+   else if c == '*':
+      type = TOK_STAR
+   else if c == '&':
+      type = TOK_AMP
+   else if c == '=':
+      type = TOK_ASSIGN
+
+   return makeToken(type, start, 1, spaceBefore)
+
+// ============================================================================
+// LINE-BASED TOKENIZER
+// ============================================================================
+
+static void Lexer*.skipHorizontalSpace(bool* hadSpace):
+   while *self->cursor == ' ' || *self->cursor == '\t' || *self->cursor == '\r':
+      if hadSpace != null:
+         *hadSpace = true
+      self->cursor += 1
+
+static void Lexer*.skipBlockComment():
+   self->cursor += 2
+   while *self->cursor != '\0':
+      if self->cursor[0] == '*' && self->cursor[1] == '/':
+         self->cursor += 2
+         return
+      if *self->cursor == '\n':
+         self->line += 1
+      self->cursor += 1
+
+static void finalizeAndStoreLine(LineList* list, Line line):
+   if line.count > 0:
+      Token last = line.tokens[line.count - 1]
+      if last.type == TOK_COLON:
+         line.opensBlock = true
+         line.explicitBrace = false
+      else if last.type == TOK_LBRACE:
+         line.opensBlock = true
+         line.explicitBrace = true
+
+   list.addLine(line)
+
+LineList tokenize(const char* bufferStart):
+   Lexer lex
+   lex.cursor = bufferStart
+   lex.line = 1
+   lex.indentWidth = 0
+   lex.parenDepth = 0
+
+   LineList list
+   list.items = null
+   list.count = 0
+   list.capacity = 0
+
+   while *lex.cursor != '\0':
+      /// 1. Measure leading indentation
+      int spaces = 0
+      while *lex.cursor == ' ' || *lex.cursor == '\t' || *lex.cursor == '\r':
+         if *lex.cursor == '\t':
+            fprintf(stderr, "Line %d: Tabs are not allowed; use spaces.\n", lex.line)
+            exit(1)
+         if *lex.cursor == ' ':
+            spaces += 1
+         lex.cursor += 1
+
+      /// 2. Preserve blank lines
+      if *lex.cursor == '\n':
+         Line blank = makeLine(0, lex.line, true)
+         (&list).addLine(blank)
+         lex.cursor += 1
+         lex.line += 1
+         continue
+
+      if *lex.cursor == '\0':
+         break
+
+      /// 3. Skip comment-only lines ('//' without '///')
+      if lex.cursor[0] == '/' && lex.cursor[1] == '/' && lex.cursor[2] != '/':
+         while *lex.cursor != '\n' && *lex.cursor != '\0':
+            lex.cursor += 1
+         if *lex.cursor == '\n':
+            lex.cursor += 1
+            lex.line += 1
+         continue
+
+      /// 4. Lock indentWidth on first indented line and compute depth
+      if lex.indentWidth == 0 && spaces > 0:
+         if spaces < 2:
+            fprintf(stderr, "Line %d: Indentation must be at least 2 spaces.\n", lex.line)
+            exit(1)
+         lex.indentWidth = spaces
+
+      if lex.indentWidth > 0 && (spaces % lex.indentWidth) != 0:
+         fprintf(stderr, "Line %d: Inconsistent indentation (%d spaces).\n", lex.line, spaces)
+         exit(1)
+
+      int lineDepth = 0
+      if lex.indentWidth > 0:
+         lineDepth = spaces / lex.indentWidth
+
+      Line current = makeLine(lineDepth, lex.line, false)
+
+      /// 5. Scan tokens until logical end-of-line (staying on same Line while parenDepth > 0)
+      bool firstTokenOnLine = true
+      while *lex.cursor != '\0':
+         bool spaceBefore = false
+         (&lex).skipHorizontalSpace(&spaceBefore)
+         if firstTokenOnLine:
+            spaceBefore = false
+
+         if *lex.cursor == '\0':
+            break
+
+         if *lex.cursor == '\n':
+            lex.cursor += 1
+            lex.line += 1
+            if lex.parenDepth == 0:
+               break
+            (&lex).skipHorizontalSpace(null)
+            spaceBefore = true
+            continue
+
+         /// Inline '//' comment ends the line
+         if lex.cursor[0] == '/' && lex.cursor[1] == '/' && lex.cursor[2] != '/':
+            while *lex.cursor != '\n' && *lex.cursor != '\0':
+               lex.cursor += 1
+            if *lex.cursor == '\n':
+               lex.cursor += 1
+               lex.line += 1
+            break
+
+         if lex.cursor[0] == '/' && lex.cursor[1] == '*':
+            (&lex).skipBlockComment()
+            continue
+
+         Token tok = (&lex).nextTokenOnLine(spaceBefore)
+         (&current).addToken(tok)
+         firstTokenOnLine = false
+
+         /// Split one-liners ('if x: return NULL') into header line + indented body line
+         if tok.type == TOK_COLON && lex.parenDepth == 0:
+            (&lex).skipHorizontalSpace(null)
+            bool hasTrailingComment = (lex.cursor[0] == '/' && lex.cursor[1] == '/' && lex.cursor[2] != '/')
+            if *lex.cursor != '\n' && *lex.cursor != '\0' && !hasTrailingComment:
+               current.opensBlock = true
+               (&list).addLine(current)
+
+               current = makeLine(current.depth + 1, lex.line, false)
+               firstTokenOnLine = true
+
+      if current.count > 0:
+         finalizeAndStoreLine(&list, current)
+
+   return list
+   

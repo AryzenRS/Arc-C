@@ -1,0 +1,32 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+bring "types.ac"
+bring "loader.ac"
+bring "lexer.ac"
+bring "ufcs.ac"
+bring "emitter.ac"
+
+// ============================================================================
+// MAIN ENTRY
+// ============================================================================
+
+int main(int argc, char** argv):
+   if argc < 2:
+      fprintf(stderr, "Usage: arcc <file.arcc>\n")
+      return 1
+
+   char* bufferStart = loadWithBrings(argv[1])
+   if bufferStart == null:
+      fprintf(stderr, "Failed to load file: %s\n", argv[1])
+      return 1
+
+   LineList lines = tokenize(bufferStart)
+   (&lines).transform()
+   (&lines).emitC(stdout)
+
+   (&lines).freeAll()
+   bufferStart.free()
+   return 0

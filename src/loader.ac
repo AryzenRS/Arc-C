@@ -1,0 +1,236 @@
+// ============================================================================
+// PRE-LEX 'bring' FILE EXPANDER & FILE I/O
+// ============================================================================
+
+typedef struct {
+   char* data
+   int count
+   int capacity
+} TextBuffer
+
+typedef struct {
+   char** paths
+   int count
+   int capacity
+} BringHistory
+
+static TextBuffer makeTextBuffer():
+   TextBuffer buf
+   buf.data = malloc(1024)
+   if buf.data == null:
+      fprintf(stderr, "Out of memory creating text buffer.\n")
+      exit(1)
+   buf.data[0] = '\0'
+   buf.count = 0
+   buf.capacity = 1024
+   return buf
+
+static void TextBuffer*.appendSlice(const char* src, int len):
+   if len <= 0: return
+   while self->count + len + 1 > self->capacity:
+      self->capacity = self->capacity * 2
+      self->data = realloc(self->data, (size_t)self->capacity)
+      if self->data == null:
+         fprintf(stderr, "Out of memory growing text buffer.\n")
+         exit(1)
+
+   memcpy(self->data + self->count, src, (size_t)len)
+   self->count += len
+   self->data[self->count] = '\0'
+
+static void TextBuffer*.appendChar(char c):
+   char tmp[1]
+   tmp[0] = c
+   self.appendSlice(tmp, 1)
+
+static BringHistory makeBringHistory():
+   BringHistory hist
+   hist.paths = null
+   hist.count = 0
+   hist.capacity = 0
+   return hist
+
+static bool BringHistory*.contains(const char* canonicalPath):
+   for (int i = 0; i < self->count; i++):
+      if strcmp(self->paths[i], canonicalPath) == 0: return true
+   return false
+
+static void BringHistory*.add(char* canonicalPath):
+   if self->count >= self->capacity:
+      if self->capacity == 0:
+         self->capacity = 16
+      else:
+         self->capacity = self->capacity * 2
+
+      size_t bytes = sizeof(char*) * (size_t)self->capacity
+      self->paths = realloc(self->paths, bytes)
+      if self->paths == null:
+         fprintf(stderr, "Out of memory growing bring history.\n")
+         exit(1)
+
+   self->paths[self->count] = canonicalPath
+   self->count += 1
+
+static void BringHistory*.freeHistory():
+   for (int i = 0; i < self->count; i++):
+      self->paths[i].free()
+   self->paths.free()
+   self->paths = null
+   self->count = 0
+   self->capacity = 0
+
+static char* resolveRelativePath(const char* callerFile, const char* targetPath):
+   if targetPath[0] == '/' || targetPath[0] == '\\':
+      size_t len = strlen(targetPath)
+      char* copy = malloc(len + 1)
+      if copy == null: exit(1)
+      memcpy(copy, targetPath, len + 1)
+      return copy
+
+   int lastSlash = -1
+   int callerLen = (int)strlen(callerFile)
+   for (int i = 0; i < callerLen; i++):
+      if callerFile[i] == '/' || callerFile[i] == '\\':
+         lastSlash = i
+
+   int dirLen = lastSlash + 1
+   int targetLen = (int)strlen(targetPath)
+   char* combined = malloc((size_t)(dirLen + targetLen + 1))
+   if combined == null:
+      fprintf(stderr, "Out of memory resolving path.\n")
+      exit(1)
+
+   if dirLen > 0:
+      memcpy(combined, callerFile, (size_t)dirLen)
+   memcpy(combined + dirLen, targetPath, (size_t)(targetLen + 1))
+   return combined
+
+static char* parseBringTarget(const char* lineStart, int lineLen):
+   int pos = 0
+   while pos < lineLen && (lineStart[pos] == ' ' || lineStart[pos] == '\t' || lineStart[pos] == '\r'):
+      pos += 1
+
+   if lineLen - pos < 6:
+      return null
+
+   if memcmp(lineStart + pos, "bring", 5) != 0:
+      return null
+
+   char afterBring = lineStart[pos + 5]
+   if afterBring != ' ' && afterBring != '\t':
+      return null
+
+   pos += 5
+   while pos < lineLen && (lineStart[pos] == ' ' || lineStart[pos] == '\t'):
+      pos += 1
+
+   if pos >= lineLen || lineStart[pos] != '"':
+      return null
+
+   pos += 1
+   int pathStart = pos
+   while pos < lineLen && lineStart[pos] != '"':
+      pos += 1
+
+   if pos >= lineLen || lineStart[pos] != '"':
+      return null
+
+   int pathLen = pos - pathStart
+   if pathLen <= 0:
+      return null
+
+   char* target = malloc((size_t)(pathLen + 1))
+   if target == null:
+      fprintf(stderr, "Out of memory parsing bring path.\n")
+      exit(1)
+
+   memcpy(target, lineStart + pathStart, (size_t)pathLen)
+   target[pathLen] = '\0'
+   return target
+
+static void expandBringsRecursive(const char* filePath, BringHistory* history, TextBuffer* out):
+   char* canonical = realpath(filePath, null)
+   if canonical == null:
+      fprintf(stderr, "Failed to resolve file: %s\n", filePath)
+      exit(1)
+
+   if history.contains(canonical):
+      canonical.free()
+      return
+
+   history.add(canonical)
+
+   char* raw = loadInFile(canonical)
+   if raw == null:
+      fprintf(stderr, "Failed to load file: %s\n", canonical)
+      exit(1)
+
+   const char* cursor = raw
+   while *cursor != '\0':
+      const char* lineStart = cursor
+      while *cursor != '\n' && *cursor != '\0':
+         cursor += 1
+
+      int lineLen = (int)(cursor - lineStart)
+      bool hasNewline = (*cursor == '\n')
+      if hasNewline:
+         cursor += 1
+
+      char* targetRel = parseBringTarget(lineStart, lineLen)
+      if targetRel != null:
+         char* targetPath = resolveRelativePath(canonical, targetRel)
+         targetRel.free()
+
+         int beforeCount = out->count
+         expandBringsRecursive(targetPath, history, out)
+         targetPath.free()
+
+         if out->count > beforeCount && out->data[out->count - 1] != '\n':
+            out.appendChar('\n')
+      else:
+         out.appendSlice(lineStart, lineLen)
+         if hasNewline:
+            out.appendChar('\n')
+
+   raw.free()
+
+char* loadWithBrings(const char* entryFile):
+   BringHistory history = makeBringHistory()
+   TextBuffer out = makeTextBuffer()
+
+   expandBringsRecursive(entryFile, &history, &out)
+   (&history).freeHistory()
+   return out.data
+
+char* loadInFile(const char* fileAddress):
+   FILE* source = fopen(fileAddress, "rb")
+   if source == null:
+      perror(fileAddress)
+      return null
+
+   if source.fseek(0, SEEK_END) != 0:
+      source.fclose()
+      return null
+
+   long size = source.ftell()
+   if size < 0:
+      source.fclose()
+      return null
+
+   source.rewind()
+
+   char* bufferStart = malloc((size_t)size + 1)
+   if bufferStart == null:
+      source.fclose()
+      return null
+
+   size_t bytesRead = bufferStart.fread(1, (size_t)size, source)
+   if bytesRead != (size_t)size:
+      source.fclose()
+      bufferStart.free()
+      return null
+
+   bufferStart[bytesRead] = '\0'
+   source.fclose()
+   return bufferStart
+   

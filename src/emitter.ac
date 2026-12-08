@@ -1,0 +1,93 @@
+// ============================================================================
+// C EMITTER
+// ============================================================================
+
+static void printIndent(FILE* out, int depth):
+   int totalSpaces = depth * 3
+   for (int i = 0; i < totalSpaces; i++):
+      fputc(' ', out)
+
+static int LineList*.nextCodeDepth(int index):
+   for (int i = index + 1; i < self->count; i++):
+      if !self->items[i].isBlank: return self->items[i].depth
+   return 0
+
+void LineList*.emitC(FILE* out):
+   int currentDepth = 0
+   bool explicitBraceStack[128]
+   for (int s = 0; s < 128; s++):
+      explicitBraceStack[s] = false
+
+   for (int i = 0; i < self->count; i++):
+      Line line = self->items[i]
+
+      if line.isBlank:
+         int targetDepth = self.nextCodeDepth(i)
+         while currentDepth > targetDepth:
+            if !explicitBraceStack[currentDepth]:
+               printIndent(out, currentDepth - 1)
+               fprintf(out, "}\n")
+            currentDepth -= 1
+         fputc('\n', out)
+         continue
+
+      /// Close any indented blocks that ended before this line's depth
+      while currentDepth > line.depth:
+         if !explicitBraceStack[currentDepth]:
+            printIndent(out, currentDepth - 1)
+            fprintf(out, "}\n")
+         currentDepth -= 1
+
+      printIndent(out, line.depth)
+
+      bool wrapCondition = false
+      bool suppressSpace = false
+
+      for (int t = 0; t < line.count; t++):
+         Token tok = line.tokens[t]
+         Token next = tok
+         if t + 1 < line.count:
+            next = line.tokens[t + 1]
+
+         /// Skip trailing ':' because opensBlock emits ' {' below
+         if t == line.count - 1 && tok.type == TOK_COLON && line.opensBlock:
+            break
+
+         if tok.spaceBefore && !suppressSpace:
+            fputc(' ', out)
+         suppressSpace = false
+
+         if tok.type == TOK_KW_NULL:
+            fprintf(out, "NULL")
+         else:
+            fprintf(out, "%.*s", tok.length, tok.start)
+
+         if tok.type == TOK_KW_COND && next.type != TOK_LPAREN:
+            fprintf(out, " (")
+            wrapCondition = true
+            suppressSpace = true
+
+      if wrapCondition:
+         fputc(')', out)
+
+      if line.opensBlock:
+         if !line.explicitBrace:
+            fprintf(out, " {")
+         fprintf(out, "\n")
+         currentDepth = line.depth + 1
+         if currentDepth < 128:
+            explicitBraceStack[currentDepth] = line.explicitBrace
+      else:
+         Token last = line.tokens[line.count - 1]
+         bool skipSemi = last.type == TOK_DOC_COMMENT || isSemiToken(last) || last.type == TOK_COMMA || last.type == TOK_RBRACE || line.tokens[0].start[0] == '#'
+         if !skipSemi:
+            fputc(';', out)
+         fputc('\n', out)
+
+   /// Close any remaining blocks at EOF
+   while currentDepth > 0:
+      if !explicitBraceStack[currentDepth]:
+         printIndent(out, currentDepth - 1)
+         fprintf(out, "}\n")
+      currentDepth -= 1
+      

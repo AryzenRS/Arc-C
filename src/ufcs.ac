@@ -1,0 +1,234 @@
+// ============================================================================
+// LINE TRANSFORMATIONS (UFCS)
+// ============================================================================
+
+static bool isArrowToken(Token tok):
+   return tok.type == TOK_SYMBOL && tok.length == 2 && tok.start[0] == '-' && tok.start[1] == '>'
+
+static bool isSemiToken(Token tok):
+   return tok.type == TOK_SYMBOL && tok.length == 1 && tok.start[0] == ';'
+
+static bool isControlWord(Token tok):
+   if tok.type == TOK_KW_COND || tok.type == TOK_KW_DEFER:
+      return true
+   if tok.type != TOK_WORD:
+      return false
+   if sliceEquals(tok.start, tok.length, "return"): return true
+   if sliceEquals(tok.start, tok.length, "else"): return true
+   if sliceEquals(tok.start, tok.length, "for"): return true
+   return false
+
+static bool Line*.isUFCSCallSite(int index):
+   if index + 2 >= self->count:
+      return false
+   if self->tokens[index].type != TOK_DOT:
+      return false
+   if self->tokens[index + 1].type != TOK_WORD:
+      return false
+   return self->tokens[index + 2].type == TOK_LPAREN
+
+static bool Line*.hasArgsAfterOpenParen(int openParenIndex):
+   if openParenIndex + 1 >= self->count:
+      return false
+   return self->tokens[openParenIndex + 1].type != TOK_RPAREN
+
+static int Line*.findMatchingCloseParen(int openParenIndex):
+   int depth = 1
+   for (int i = openParenIndex + 1; i < self->count; i++):
+      TokenType type = self->tokens[i].type
+      if type == TOK_LPAREN:
+         depth += 1
+      else if type == TOK_RPAREN:
+         depth -= 1
+         if depth == 0:
+            return i
+
+   return -1
+
+static int Line*.findMatchingOpenBracket(int closeIndex):
+   int depth = 1
+   for (int i = closeIndex - 1; i >= 0; i--):
+      TokenType type = self->tokens[i].type
+      if type == TOK_RPAREN || type == TOK_RBRACKET:
+         depth += 1
+      else if type == TOK_LPAREN || type == TOK_LBRACKET:
+         depth -= 1
+         if depth == 0:
+            return i
+
+   return -1
+
+static bool Line*.tryRewriteUFCSDecl(int dotIndex, Line* out, bool* nextArgNeedsSpace):
+   int openParenIndex = dotIndex + 2
+   int closeParenIndex = self.findMatchingCloseParen(openParenIndex)
+   if closeParenIndex < 0:
+      return false
+
+   int afterParenIndex = closeParenIndex + 1
+   if afterParenIndex >= self->count:
+      return false
+
+   Token afterTok = self->tokens[afterParenIndex]
+   bool isHeaderEnd = (afterTok.type == TOK_COLON) || (afterTok.type == TOK_LBRACE) || isSemiToken(afterTok)
+   if !isHeaderEnd:
+      return false
+
+   int recvIdentIndex = out->count - 1
+   if recvIdentIndex < 1:
+      return false
+
+   int starCount = 0
+   while recvIdentIndex >= 1 && out->tokens[recvIdentIndex].type == TOK_STAR:
+      starCount += 1
+      recvIdentIndex -= 1
+
+   if recvIdentIndex < 1 || out->tokens[recvIdentIndex].type != TOK_WORD:
+      return false
+
+   int recvStart = recvIdentIndex
+   if recvStart > 0 && out->tokens[recvStart - 1].type == TOK_GT:
+      starCount += 1
+      recvStart -= 1
+
+   bool foundReturnType = false
+   for (int i = recvStart - 1; i >= 0; i--):
+      Token tok = out->tokens[i]
+      if tok.type == TOK_KW_EXPORT:
+         break
+      if isControlWord(tok) || tok.type == TOK_ASSIGN || tok.type == TOK_LPAREN || tok.type == TOK_COMMA:
+         return false
+      if tok.type == TOK_WORD || tok.type == TOK_STAR || tok.type == TOK_GT || tok.type == TOK_LT:
+         foundReturnType = true
+
+   if !foundReturnType:
+      return false
+
+   Token receiverIdent = out->tokens[recvIdentIndex]
+   Token fnNameToken = self->tokens[dotIndex + 1]
+   Token openParenToken = self->tokens[openParenIndex]
+
+   out->count = recvStart
+
+   fnNameToken.spaceBefore = true
+   out.addToken(fnNameToken)
+
+   openParenToken.spaceBefore = false
+   out.addToken(openParenToken)
+
+   receiverIdent.spaceBefore = false
+   out.addToken(receiverIdent)
+
+   for (int s = 0; s < starCount; s++):
+      out.addToken(makeSyntheticToken(TOK_STAR, "*", false))
+
+   out.addToken(makeSyntheticToken(TOK_WORD, "self", true))
+
+   if self.hasArgsAfterOpenParen(openParenIndex):
+      out.addToken(makeSyntheticToken(TOK_COMMA, ",", false))
+      *nextArgNeedsSpace = true
+
+   return true
+
+static int Line*.findCallTargetStart():
+   int pos = self->count - 1
+
+   while pos >= 0:
+      Token tok = self->tokens[pos]
+      TokenType type = tok.type
+
+      if type == TOK_RPAREN || type == TOK_RBRACKET:
+         int openIndex = self.findMatchingOpenBracket(pos)
+         if openIndex < 0:
+            return pos + 1
+         if type == TOK_RPAREN && openIndex > 0 && isControlWord(self->tokens[openIndex - 1]):
+            return pos + 1
+         pos = openIndex - 1
+         continue
+
+      if type == TOK_WORD || type == TOK_LITERAL || type == TOK_DOT || isArrowToken(tok):
+         pos -= 1
+         continue
+
+      if type == TOK_STAR || type == TOK_AMP || type == TOK_GT:
+         if pos == 0:
+            pos -= 1
+            continue
+         Token prev = self->tokens[pos - 1]
+         TokenType prevType = prev.type
+         if isControlWord(prev) || prevType == TOK_LPAREN || prevType == TOK_LBRACKET || prevType == TOK_COMMA || prevType == TOK_ASSIGN || prevType == TOK_SYMBOL:
+            pos -= 1
+            continue
+
+      break
+
+   return pos + 1
+
+static void Line*.emitUFCSCall(Line* srcLine, int dotIndex, int targetStart, bool* nextArgNeedsSpace):
+   int targetCount = self->count - targetStart
+   size_t sliceBytes = sizeof(Token) * (size_t)targetCount
+   Token* targetSlice = malloc(sliceBytes)
+   if targetSlice == null:
+      fprintf(stderr, "Out of memory copying UFCS target.\n")
+      exit(1)
+
+   memcpy(targetSlice, &self->tokens[targetStart], sliceBytes)
+
+   bool outerSpaceBefore = targetSlice[0].spaceBefore
+   targetSlice[0].spaceBefore = false
+   self->count = targetStart
+
+   Token fnNameToken = srcLine->tokens[dotIndex + 1]
+   Token openParenToken = srcLine->tokens[dotIndex + 2]
+
+   fnNameToken.spaceBefore = outerSpaceBefore
+   self.addToken(fnNameToken)
+
+   openParenToken.spaceBefore = false
+   self.addToken(openParenToken)
+
+   for (int k = 0; k < targetCount; k++):
+      self.addToken(targetSlice[k])
+
+   targetSlice.free()
+
+   if srcLine.hasArgsAfterOpenParen(dotIndex + 2):
+      self.addToken(makeSyntheticToken(TOK_COMMA, ",", false))
+      *nextArgNeedsSpace = true
+
+static void Line*.transformUFCS():
+   if self->isBlank || self->count < 3:
+      return
+
+   Line out = makeLine(self->depth, self->srcLine, self->isBlank)
+   out.opensBlock = self->opensBlock
+   out.explicitBrace = self->explicitBrace
+
+   bool nextArgNeedsSpace = false
+
+   for (int i = 0; i < self->count; i++):
+      Token tok = self->tokens[i]
+
+      if nextArgNeedsSpace:
+         tok.spaceBefore = true
+         nextArgNeedsSpace = false
+
+      if self.isUFCSCallSite(i):
+         if self.tryRewriteUFCSDecl(i, &out, &nextArgNeedsSpace):
+            i += 2
+            continue
+
+         int targetStart = (&out).findCallTargetStart()
+         if targetStart < out.count:
+            (&out).emitUFCSCall(self, i, targetStart, &nextArgNeedsSpace)
+            i += 2
+            continue
+
+      (&out).addToken(tok)
+
+   self->tokens.free()
+   *self = out
+
+void LineList*.transform():
+   for (int i = 0; i < self->count; i++):
+      (&self->items[i]).transformUFCS()
+      
