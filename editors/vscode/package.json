@@ -1,0 +1,37 @@
+{
+  "name": "arcc-lang",
+  "displayName": "Arc-C",
+  "description": "Syntax highlighting and editor support for Arc-C (.ac)",
+  "version": "0.0.1",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "arcc",
+        "aliases": [
+          "Arc-C",
+          "arcc"
+        ],
+        "extensions": [
+          ".ac",
+          ".arcc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "arcc",
+        "scopeName": "source.arcc",
+        "path": "./syntaxes/arcc.tmLanguage.json"
+      }
+    ]
+  }
+}

@@ -8,6 +8,7 @@
 *.dylib
 *.so
 *.dSYM/
+*.vsix
 
 # Generated C output directory
 /out/
