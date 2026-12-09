@@ -26,6 +26,25 @@ static bool endsWith(const char* str, const char* suffix):
    if strLen < sufLen: return false
    return memcmp(str + (strLen - sufLen), suffix, (size_t)sufLen) == 0
 
+static char* extractParentDir(const char* filePath):
+   int len = (int)strlen(filePath)
+   int lastSlash = -1
+   for (int i = 0; i < len; i++):
+      if filePath[i] == '/' || filePath[i] == '\\':
+         lastSlash = i
+
+   if lastSlash < 0:
+      return copyCString("")
+
+   char* dir = malloc((size_t)(lastSlash + 1))
+   if dir == null:
+      fprintf(stderr, "Out of memory extracting parent directory.\n")
+      exit(1)
+
+   memcpy(dir, filePath, (size_t)lastSlash)
+   dir[lastSlash] = '\0'
+   return dir
+
 static char* deriveDefaultCPath(const char* inputPath):
    int len = (int)strlen(inputPath)
    int lastSlash = -1
@@ -92,17 +111,7 @@ static bool isMSVCCompiler(const char* compilerPath):
    if sliceEquals(base, baseLen, "CL.EXE"): return true
    return false
 
-static bool writeTranspiledC(LineList* lines, const char* cOutputPath):
-   FILE* outFile = fopen(cOutputPath, "wb")
-   if outFile == null:
-      perror(cOutputPath)
-      return false
-
-   lines.emitC(outFile)
-   outFile.fclose()
-   return true
-
-static int invokeCCompiler(const char* compiler, const char* tempCPath, const char* exeOutPath, const char* tempObjPath, char** extraFlags, int extraFlagCount):
+static int invokeCCompilerMulti(const char* compiler, StringList* cFiles, const char* exeOutPath, const char* tempObjPath, StringList* graphFlags, char** extraFlags, int extraFlagCount):
    TextBuffer cmd = makeTextBuffer()
 
    if hasSpaces(compiler):
@@ -111,17 +120,27 @@ static int invokeCCompiler(const char* compiler, const char* tempCPath, const ch
       (&cmd).appendStr(compiler)
 
    if isMSVCCompiler(compiler):
-      (&cmd).appendStr(" /nologo ")
-      (&cmd).appendQuoted(tempCPath)
+      (&cmd).appendStr(" /nologo")
+      for (int i = 0; i < cFiles->count; i++):
+         (&cmd).appendChar(' ')
+         (&cmd).appendQuoted(cFiles->items[i])
       (&cmd).appendStr(" /Fe:")
       (&cmd).appendQuoted(exeOutPath)
       (&cmd).appendStr(" /Fo:")
       (&cmd).appendQuoted(tempObjPath)
    else:
-      (&cmd).appendChar(' ')
-      (&cmd).appendQuoted(tempCPath)
+      for (int i = 0; i < cFiles->count; i++):
+         (&cmd).appendChar(' ')
+         (&cmd).appendQuoted(cFiles->items[i])
       (&cmd).appendStr(" -o ")
       (&cmd).appendQuoted(exeOutPath)
+
+   for (int i = 0; i < graphFlags->count; i++):
+      (&cmd).appendChar(' ')
+      if hasSpaces(graphFlags->items[i]):
+         (&cmd).appendQuoted(graphFlags->items[i])
+      else:
+         (&cmd).appendStr(graphFlags->items[i])
 
    for (int i = 0; i < extraFlagCount; i++):
       (&cmd).appendChar(' ')

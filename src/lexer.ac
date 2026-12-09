@@ -21,6 +21,7 @@ static TokenType classifyWord(const char* start, int length):
    if sliceEquals(start, length, "feat"): return TOK_KW_FEAT
    if sliceEquals(start, length, "Feat"): return TOK_KW_FEAT
    if sliceEquals(start, length, "export"): return TOK_KW_EXPORT
+   if sliceEquals(start, length, "import"): return TOK_KW_IMPORT
    if sliceEquals(start, length, "defer"): return TOK_KW_DEFER
    if sliceEquals(start, length, "overload"): return TOK_KW_OVERLOAD
    return TOK_WORD
@@ -259,4 +260,3 @@ LineList tokenize(const char* bufferStart):
          finalizeAndStoreLine(&list, current)
 
    return list
-   

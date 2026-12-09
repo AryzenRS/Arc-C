@@ -81,11 +81,7 @@ static void BringHistory*.freeHistory():
 
 static char* resolveRelativePath(const char* callerFile, const char* targetPath):
    if targetPath[0] == '/' || targetPath[0] == '\\':
-      size_t len = strlen(targetPath)
-      char* copy = malloc(len + 1)
-      if copy == null: exit(1)
-      memcpy(copy, targetPath, len + 1)
-      return copy
+      return copyCString(targetPath)
 
    int lastSlash = -1
    int callerLen = (int)strlen(callerFile)
@@ -105,7 +101,7 @@ static char* resolveRelativePath(const char* callerFile, const char* targetPath)
    memcpy(combined + dirLen, targetPath, (size_t)(targetLen + 1))
    return combined
 
-static char* parseBringTarget(const char* lineStart, int lineLen):
+static char* parseBringTarget(const char* filePath, int lineNum, const char* lineStart, int lineLen):
    int pos = 0
    while pos < lineLen && (lineStart[pos] == ' ' || lineStart[pos] == '\t' || lineStart[pos] == '\r'):
       pos += 1
@@ -119,6 +115,10 @@ static char* parseBringTarget(const char* lineStart, int lineLen):
    char afterBring = lineStart[pos + 5]
    if afterBring != ' ' && afterBring != '\t':
       return null
+
+   if pos > 0:
+      fprintf(stderr, "%s:%d: 'bring' is only allowed at the root level (column 0).\n", filePath, lineNum)
+      exit(1)
 
    pos += 5
    while pos < lineLen && (lineStart[pos] == ' ' || lineStart[pos] == '\t'):
@@ -166,6 +166,7 @@ static void expandBringsRecursive(const char* filePath, BringHistory* history, T
       exit(1)
 
    const char* cursor = raw
+   int lineNum = 1
    while *cursor != '\0':
       const char* lineStart = cursor
       while *cursor != '\n' && *cursor != '\0':
@@ -176,7 +177,7 @@ static void expandBringsRecursive(const char* filePath, BringHistory* history, T
       if hasNewline:
          cursor += 1
 
-      char* targetRel = parseBringTarget(lineStart, lineLen)
+      char* targetRel = parseBringTarget(canonical, lineNum, lineStart, lineLen)
       if targetRel != null:
          char* targetPath = resolveRelativePath(canonical, targetRel)
          targetRel.free()
@@ -191,6 +192,8 @@ static void expandBringsRecursive(const char* filePath, BringHistory* history, T
          out.appendSlice(lineStart, lineLen)
          if hasNewline:
             out.appendChar('\n')
+
+      lineNum += 1
 
    raw.free()
 
@@ -233,4 +236,3 @@ char* loadInFile(const char* fileAddress):
    bufferStart[bytesRead] = '\0'
    source.fclose()
    return bufferStart
-   

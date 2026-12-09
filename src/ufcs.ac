@@ -140,7 +140,7 @@ static int Line*.findCallTargetStart():
          int openIndex = self.findMatchingOpenBracket(pos)
          if openIndex < 0:
             return pos + 1
-         if type == TOK_RPAREN && openIndex > 0 && isControlWord(self->tokens[openIndex - 1]):
+         if pos < self->count - 1 && type == TOK_RPAREN && openIndex > 0 && isControlWord(self->tokens[openIndex - 1]):
             return pos + 1
          pos = openIndex - 1
          continue
@@ -231,4 +231,3 @@ static void Line*.transformUFCS():
 void LineList*.transform():
    for (int i = 0; i < self->count; i++):
       (&self->items[i]).transformUFCS()
-      

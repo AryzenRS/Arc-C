@@ -8,6 +8,7 @@ bring "loader.ac"
 bring "lexer.ac"
 bring "ufcs.ac"
 bring "emitter.ac"
+bring "modules.ac"
 bring "driver.ac"
 
 // ============================================================================
@@ -63,14 +64,7 @@ int main(int argc, char** argv):
       extraFlags.free()
       return 1
 
-   char* bufferStart = loadWithBrings(inputPath)
-   if bufferStart == null:
-      fprintf(stderr, "Failed to load file: %s\n", inputPath)
-      extraFlags.free()
-      return 1
-
-   LineList lines = tokenize(bufferStart)
-   (&lines).transform()
+   BuildGraph graph = makeBuildGraph()
 
    /// Mode 1: Default output (<input>.c) or explicit .c target (-o foo.c)
    if outputPath == null || endsWith(outputPath, ".c"):
@@ -80,38 +74,53 @@ int main(int argc, char** argv):
          ownedCPath = deriveDefaultCPath(inputPath)
          targetCPath = ownedCPath
 
-      bool ok = writeTranspiledC(&lines, targetCPath)
+      char* outDir = extractParentDir(targetCPath)
+      if outDir[0] != '\0':
+         TextBuffer incFlag = makeTextBuffer()
+         (&incFlag).appendSlice("-I", 2)
+         (&incFlag).appendStr(outDir)
+         (&graph.ccFlags).addUniqueCopy(incFlag.data)
+         incFlag.data.free()
+
+      bool ok = compileModuleUnit(inputPath, outDir, targetCPath, &graph, null)
+
+      outDir.free()
       if ownedCPath != null:
          ownedCPath.free()
-
-      (&lines).freeAll()
-      bufferStart.free()
+      (&graph).freeGraph()
       extraFlags.free()
       if !ok: return 1
       return 0
 
    /// Mode 2: Executable output (-o <exe>) via resolved C compiler
+   char* outDir = extractParentDir(outputPath)
+   if outDir[0] != '\0':
+      TextBuffer incFlag = makeTextBuffer()
+      (&incFlag).appendSlice("-I", 2)
+      (&incFlag).appendStr(outDir)
+      (&graph.ccFlags).addUniqueCopy(incFlag.data)
+      incFlag.data.free()
+
    char* tempCPath = buildTempPath(outputPath, ".arcc.tmp.c")
    char* tempObjPath = buildTempPath(outputPath, ".arcc.tmp.obj")
 
-   if !writeTranspiledC(&lines, tempCPath):
+   if !compileModuleUnit(inputPath, outDir, tempCPath, &graph, null):
+      outDir.free()
       tempCPath.free()
       tempObjPath.free()
-      (&lines).freeAll()
-      bufferStart.free()
+      (&graph).freeGraph()
       extraFlags.free()
       return 1
 
-   (&lines).freeAll()
-   bufferStart.free()
-
    const char* compiler = resolveCCompiler(cliCompiler)
-   int ccStatus = invokeCCompiler(compiler, tempCPath, outputPath, tempObjPath, extraFlags, extraFlagCount)
+   int ccStatus = invokeCCompilerMulti(compiler, &graph.cFiles, outputPath, tempObjPath, &graph.ccFlags, extraFlags, extraFlagCount)
 
    remove(tempCPath)
    remove(tempObjPath)
+   outDir.free()
    tempCPath.free()
    tempObjPath.free()
+   (&graph).freeGraph()
    extraFlags.free()
 
    if ccStatus != 0:

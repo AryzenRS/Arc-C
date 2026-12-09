@@ -1,0 +1,387 @@
+// ============================================================================
+// MODULE CRAWLER ('import' FOR .ac AND .e FILES)
+// ============================================================================
+
+static BuildGraph makeBuildGraph():
+   BuildGraph graph
+   graph.visitedPaths = makeStringList()
+   graph.cFiles = makeStringList()
+   graph.ccFlags = makeStringList()
+   return graph
+
+static void BuildGraph*.freeGraph():
+   (&self->visitedPaths).freeAllStrings()
+   (&self->cFiles).freeAllStrings()
+   (&self->ccFlags).freeAllStrings()
+
+static bool fileExists(const char* path):
+   FILE* f = fopen(path, "rb")
+   if f == null:
+      return false
+   f.fclose()
+   return true
+
+static char* getBaseStem(const char* path):
+   int len = (int)strlen(path)
+   int lastSlash = -1
+   int lastDot = -1
+
+   for (int i = 0; i < len; i++):
+      if path[i] == '/' || path[i] == '\\':
+         lastSlash = i
+      else if path[i] == '.':
+         lastDot = i
+
+   int start = lastSlash + 1
+   int end = len
+   if lastDot > lastSlash:
+      end = lastDot
+
+   int stemLen = end - start
+   char* stem = malloc((size_t)(stemLen + 1))
+   if stem == null:
+      fprintf(stderr, "Out of memory extracting file stem.\n")
+      exit(1)
+
+   memcpy(stem, path + start, (size_t)stemLen)
+   stem[stemLen] = '\0'
+   return stem
+
+static char* joinDirAndFile(const char* dir, const char* fileName):
+   if dir == null || dir[0] == '\0':
+      return copyCString(fileName)
+
+   int dirLen = (int)strlen(dir)
+   int fileLen = (int)strlen(fileName)
+   bool needsSlash = (dir[dirLen - 1] != '/' && dir[dirLen - 1] != '\\')
+
+   int extra = 0
+   if needsSlash:
+      extra = 1
+
+   char* out = malloc((size_t)(dirLen + extra + fileLen + 1))
+   if out == null:
+      fprintf(stderr, "Out of memory joining path.\n")
+      exit(1)
+
+   memcpy(out, dir, (size_t)dirLen)
+   if needsSlash:
+      out[dirLen] = '/'
+   memcpy(out + dirLen + extra, fileName, (size_t)(fileLen + 1))
+   return out
+
+static char* buildWithSuffix(const char* base, const char* suffix):
+   int baseLen = (int)strlen(base)
+   int sufLen = (int)strlen(suffix)
+   char* out = malloc((size_t)(baseLen + sufLen + 1))
+   if out == null:
+      fprintf(stderr, "Out of memory appending suffix.\n")
+      exit(1)
+
+   memcpy(out, base, (size_t)baseLen)
+   memcpy(out + baseLen, suffix, (size_t)(sufLen + 1))
+   return out
+
+static char* resolveImportTarget(const char* importerFile, const char* rawTarget):
+   char* candidate = resolveRelativePath(importerFile, rawTarget)
+   if fileExists(candidate):
+      return candidate
+   candidate.free()
+
+   char* withAc = buildWithSuffix(rawTarget, ".ac")
+   char* acCandidate = resolveRelativePath(importerFile, withAc)
+   withAc.free()
+   if fileExists(acCandidate):
+      return acCandidate
+   acCandidate.free()
+
+   char* withE = buildWithSuffix(rawTarget, ".e")
+   char* eCandidate = resolveRelativePath(importerFile, withE)
+   withE.free()
+   if fileExists(eCandidate):
+      return eCandidate
+   eCandidate.free()
+
+   return null
+
+static char* extractImportTargetFromLine(Line* line):
+   if line->count < 2 || line->tokens[0].type != TOK_KW_IMPORT:
+      return null
+
+   Token tok = line->tokens[1]
+   if tok.type == TOK_LITERAL && tok.length >= 3 && tok.start[0] == '"':
+      int pathLen = tok.length - 2
+      char* path = malloc((size_t)(pathLen + 1))
+      if path == null:
+         fprintf(stderr, "Out of memory parsing import string.\n")
+         exit(1)
+      memcpy(path, tok.start + 1, (size_t)pathLen)
+      path[pathLen] = '\0'
+      return path
+
+   if tok.type == TOK_WORD:
+      char* name = malloc((size_t)(tok.length + 1))
+      if name == null:
+         fprintf(stderr, "Out of memory parsing import identifier.\n")
+         exit(1)
+      memcpy(name, tok.start, (size_t)tok.length)
+      name[tok.length] = '\0'
+      return name
+
+   return null
+
+static bool LineList*.hasAnyExports():
+   for (int i = 0; i < self->count; i++):
+      Line line = self->items[i]
+      if !line.isBlank && line.depth == 0 && line.tokens[0].type == TOK_KW_EXPORT:
+         return true
+   return false
+
+static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringList* headerIncludes):
+   char* raw = loadInFile(eFilePath)
+   if raw == null:
+      fprintf(stderr, "Failed to read interface file: %s\n", eFilePath)
+      exit(1)
+
+   const char* cursor = raw
+   while *cursor != '\0':
+      const char* lineStart = cursor
+      while *cursor != '\n' && *cursor != '\0':
+         cursor += 1
+      int lineLen = (int)(cursor - lineStart)
+      if *cursor == '\n':
+         cursor += 1
+
+      int pos = 0
+      while pos < lineLen && (lineStart[pos] == ' ' || lineStart[pos] == '\t' || lineStart[pos] == '\r'):
+         pos += 1
+      if pos >= lineLen || lineStart[pos] == '#':
+         continue
+
+      int trimEnd = lineLen
+      while trimEnd > pos && (lineStart[trimEnd - 1] == ' ' || lineStart[trimEnd - 1] == '\t' || lineStart[trimEnd - 1] == '\r'):
+         trimEnd -= 1
+
+      int remLen = trimEnd - pos
+      const char* line = lineStart + pos
+
+      if remLen > 7 && memcmp(line, "header ", 7) == 0:
+         int argLen = remLen - 7
+         char* hdr = malloc((size_t)(argLen + 1))
+         if hdr == null: exit(1)
+         memcpy(hdr, line + 7, (size_t)argLen)
+         hdr[argLen] = '\0'
+         headerIncludes.addUniqueCopy(hdr)
+         hdr.free()
+      else if remLen > 6 && memcmp(line, "cfile ", 6) == 0:
+         int argStart = 6
+         int argLen = remLen - 6
+         if argLen >= 2 && line[argStart] == '"':
+            argStart += 1
+            argLen -= 2
+         char* relC = malloc((size_t)(argLen + 1))
+         if relC == null: exit(1)
+         memcpy(relC, line + argStart, (size_t)argLen)
+         relC[argLen] = '\0'
+         char* resolvedC = resolveRelativePath(eFilePath, relC)
+         relC.free()
+         (&graph->cFiles).addUniqueCopy(resolvedC)
+         resolvedC.free()
+      else if remLen > 7 && memcmp(line, "incdir ", 7) == 0:
+         int argStart = 7
+         int argLen = remLen - 7
+         if argLen >= 2 && line[argStart] == '"':
+            argStart += 1
+            argLen -= 2
+         char* relDir = malloc((size_t)(argLen + 1))
+         if relDir == null: exit(1)
+         memcpy(relDir, line + argStart, (size_t)argLen)
+         relDir[argLen] = '\0'
+         char* resolvedDir = resolveRelativePath(eFilePath, relDir)
+         relDir.free()
+         TextBuffer flag = makeTextBuffer()
+         (&flag).appendSlice("-I", 2)
+         (&flag).appendSlice(resolvedDir, (int)strlen(resolvedDir))
+         (&graph->ccFlags).addUniqueCopy(flag.data)
+         flag.data.free()
+         resolvedDir.free()
+      else if remLen > 7 && memcmp(line, "libdir ", 7) == 0:
+         int argStart = 7
+         int argLen = remLen - 7
+         if argLen >= 2 && line[argStart] == '"':
+            argStart += 1
+            argLen -= 2
+         char* relDir = malloc((size_t)(argLen + 1))
+         if relDir == null: exit(1)
+         memcpy(relDir, line + argStart, (size_t)argLen)
+         relDir[argLen] = '\0'
+         char* resolvedDir = resolveRelativePath(eFilePath, relDir)
+         relDir.free()
+         TextBuffer flag = makeTextBuffer()
+         (&flag).appendSlice("-L", 2)
+         (&flag).appendSlice(resolvedDir, (int)strlen(resolvedDir))
+         (&graph->ccFlags).addUniqueCopy(flag.data)
+         flag.data.free()
+         resolvedDir.free()
+      else if remLen > 5 && memcmp(line, "link ", 5) == 0:
+         int argLen = remLen - 5
+         char* linkArg = malloc((size_t)(argLen + 1))
+         if linkArg == null: exit(1)
+         memcpy(linkArg, line + 5, (size_t)argLen)
+         linkArg[argLen] = '\0'
+         (&graph->ccFlags).addUniqueCopy(linkArg)
+         linkArg.free()
+
+   raw.free()
+
+static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const char* explicitCPath, BuildGraph* graph, StringList* parentHeaderIncludes):
+   char* canonical = realpath(inputAcPath, null)
+   if canonical == null:
+      fprintf(stderr, "Failed to resolve file: %s\n", inputAcPath)
+      return false
+
+   char* stem = getBaseStem(canonical)
+
+   if ((&graph->visitedPaths).containsStr(canonical)):
+      if parentHeaderIncludes != null:
+         char* hdrFile = buildWithSuffix(stem, ".h")
+         char* quotedHdr = malloc(strlen(hdrFile) + 3)
+         if quotedHdr == null: exit(1)
+         sprintf(quotedHdr, "\"%s\"", hdrFile)
+         parentHeaderIncludes.addUniqueCopy(quotedHdr)
+         quotedHdr.free()
+         hdrFile.free()
+      stem.free()
+      canonical.free()
+      return true
+
+   (&graph->visitedPaths).addOwned(canonical)
+
+   char* bufferStart = loadWithBrings(canonical)
+   if bufferStart == null:
+      fprintf(stderr, "Failed to load file: %s\n", canonical)
+      stem.free()
+      return false
+
+   LineList lines = tokenize(bufferStart)
+   (&lines).transform()
+
+   StringList importedHeaders = makeStringList()
+
+   /// Recursively process all 'import' statements first
+   for (int i = 0; i < lines.count; i++):
+      Line line = lines.items[i]
+      if line.isBlank || line.tokens[0].type != TOK_KW_IMPORT:
+         continue
+      if line.depth != 0:
+         fprintf(stderr, "%s:%d: 'import' is only allowed at the root level.\n", canonical, line.srcLine)
+         exit(1)
+
+      char* rawTarget = (&line).extractImportTargetFromLine()
+      if rawTarget == null:
+         fprintf(stderr, "%s:%d: Invalid import target.\n", canonical, line.srcLine)
+         exit(1)
+
+      char* resolvedTarget = resolveImportTarget(canonical, rawTarget)
+      if resolvedTarget == null:
+         fprintf(stderr, "%s:%d: Could not find imported module '%s' (.ac or .e).\n", canonical, line.srcLine, rawTarget)
+         rawTarget.free()
+         exit(1)
+      rawTarget.free()
+
+      int targetLen = (int)strlen(resolvedTarget)
+      if targetLen > 2 && memcmp(resolvedTarget + targetLen - 2, ".e", 2) == 0:
+         parseInterfaceFile(resolvedTarget, graph, &importedHeaders)
+      else:
+         if !compileModuleUnit(resolvedTarget, outDir, null, graph, &importedHeaders):
+            resolvedTarget.free()
+            (&importedHeaders).freeAllStrings()
+            (&lines).freeAll()
+            bufferStart.free()
+            stem.free()
+            return false
+
+      resolvedTarget.free()
+
+   /// Determine output paths for .c, .h, and .e
+   char* cOutPath = null
+   if explicitCPath != null:
+      cOutPath = copyCString(explicitCPath)
+   else:
+      char* cFileName = buildWithSuffix(stem, ".c")
+      cOutPath = joinDirAndFile(outDir, cFileName)
+      cFileName.free()
+
+   bool moduleHasExports = (&lines).hasAnyExports()
+   char* hFileName = buildWithSuffix(stem, ".h")
+   char* eFileName = buildWithSuffix(stem, ".e")
+   char* hOutPath = joinDirAndFile(outDir, hFileName)
+   char* eOutPath = joinDirAndFile(outDir, eFileName)
+
+   FILE* outC = fopen(cOutPath, "wb")
+   if outC == null:
+      perror(cOutPath)
+      cOutPath.free()
+      hOutPath.free()
+      eOutPath.free()
+      hFileName.free()
+      eFileName.free()
+      (&importedHeaders).freeAllStrings()
+      (&lines).freeAll()
+      bufferStart.free()
+      stem.free()
+      return false
+
+   FILE* outH = null
+   FILE* outE = null
+   const char* selfHeaderInclude = null
+
+   if moduleHasExports || parentHeaderIncludes != null:
+      outH = fopen(hOutPath, "wb")
+      if outH == null:
+         perror(hOutPath)
+         outC.fclose()
+         exit(1)
+      outE = fopen(eOutPath, "wb")
+      if outE == null:
+         perror(eOutPath)
+         outC.fclose()
+         outH.fclose()
+         exit(1)
+
+      fprintf(outE, "# Generated by Arc-C\n")
+      fprintf(outE, "header \"%s\"\n", hFileName)
+      selfHeaderInclude = hFileName
+
+   for (int h = 0; h < importedHeaders.count; h++):
+      fprintf(outC, "#include %s\n", importedHeaders.items[h])
+   if importedHeaders.count > 0:
+      fputc('\n', outC)
+
+   emitModule(&lines, outC, outH, outE, selfHeaderInclude)
+
+   outC.fclose()
+   if outH != null:
+      outH.fclose()
+   if outE != null:
+      outE.fclose()
+
+   (&graph->cFiles).addUniqueCopy(cOutPath)
+
+   if parentHeaderIncludes != null && outH != null:
+      char* quotedHdr = malloc(strlen(hFileName) + 3)
+      if quotedHdr == null: exit(1)
+      sprintf(quotedHdr, "\"%s\"", hFileName)
+      parentHeaderIncludes.addUniqueCopy(quotedHdr)
+      quotedHdr.free()
+
+   cOutPath.free()
+   hOutPath.free()
+   eOutPath.free()
+   hFileName.free()
+   eFileName.free()
+   (&importedHeaders).freeAllStrings()
+   (&lines).freeAll()
+   bufferStart.free()
+   stem.free()
+   return true

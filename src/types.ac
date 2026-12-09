@@ -16,6 +16,7 @@ typedef enum {
    TOK_KW_NULL,
    TOK_KW_FEAT,
    TOK_KW_EXPORT,
+   TOK_KW_IMPORT,
    TOK_KW_DEFER,
    TOK_KW_OVERLOAD,
 
@@ -67,6 +68,18 @@ typedef struct {
    int parenDepth
 } Lexer
 
+typedef struct {
+   char** items
+   int count
+   int capacity
+} StringList
+
+typedef struct {
+   StringList visitedPaths
+   StringList cFiles
+   StringList ccFlags
+} BuildGraph
+
 // Forward declarations
 char* loadInFile(const char* fileAddress)
 char* loadWithBrings(const char* entryFile)
@@ -105,6 +118,56 @@ static Line makeLine(int depth, int srcLine, bool isBlank):
 static bool sliceEquals(const char* start, int length, const char* word):
    int wordLen = (int)strlen(word)
    return length == wordLen && memcmp(start, word, (size_t)wordLen) == 0
+
+static char* copyCString(const char* str):
+   size_t len = strlen(str)
+   char* copy = malloc(len + 1)
+   if copy == null:
+      fprintf(stderr, "Out of memory copying string.\n")
+      exit(1)
+   memcpy(copy, str, len + 1)
+   return copy
+
+static StringList makeStringList():
+   StringList list
+   list.items = null
+   list.count = 0
+   list.capacity = 0
+   return list
+
+static bool StringList*.containsStr(const char* value):
+   for (int i = 0; i < self->count; i++):
+      if strcmp(self->items[i], value) == 0: return true
+   return false
+
+static void StringList*.addOwned(char* ownedStr):
+   if self->count >= self->capacity:
+      if self->capacity == 0:
+         self->capacity = 16
+      else:
+         self->capacity = self->capacity * 2
+
+      size_t bytes = sizeof(char*) * (size_t)self->capacity
+      self->items = realloc(self->items, bytes)
+      if self->items == null:
+         fprintf(stderr, "Out of memory growing string list.\n")
+         exit(1)
+
+   self->items[self->count] = ownedStr
+   self->count += 1
+
+static void StringList*.addUniqueCopy(const char* str):
+   if self.containsStr(str):
+      return
+   self.addOwned(copyCString(str))
+
+static void StringList*.freeAllStrings():
+   for (int i = 0; i < self->count; i++):
+      self->items[i].free()
+   self->items.free()
+   self->items = null
+   self->count = 0
+   self->capacity = 0
 
 static void Line*.addToken(Token tok):
    if self->count >= self->capacity:
@@ -146,4 +209,3 @@ void LineList*.freeAll():
    self->items = null
    self->count = 0
    self->capacity = 0
-   

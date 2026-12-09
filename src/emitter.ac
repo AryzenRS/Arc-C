@@ -1,5 +1,5 @@
 // ============================================================================
-// C EMITTER
+// C, HEADER (.h), AND INTERFACE (.e) EMITTER
 // ============================================================================
 
 static void printIndent(FILE* out, int depth):
@@ -12,11 +12,145 @@ static int LineList*.nextCodeDepth(int index):
       if !self->items[i].isBlank: return self->items[i].depth
    return 0
 
-void LineList*.emitC(FILE* out):
+static bool isTypeKeywordToken(Token tok):
+   if tok.type != TOK_WORD: return false
+   if sliceEquals(tok.start, tok.length, "typedef"): return true
+   if sliceEquals(tok.start, tok.length, "struct"): return true
+   if sliceEquals(tok.start, tok.length, "enum"): return true
+   if sliceEquals(tok.start, tok.length, "union"): return true
+   return false
+
+static bool isStorageSpecifierToken(Token tok):
+   if tok.type != TOK_WORD: return false
+   if sliceEquals(tok.start, tok.length, "static"): return true
+   if sliceEquals(tok.start, tok.length, "extern"): return true
+   return false
+
+static bool Line*.isFunctionSignature():
+   for (int i = 0; i < self->count; i++):
+      TokenType type = self->tokens[i].type
+      if type == TOK_ASSIGN:
+         return false
+      if type == TOK_LPAREN:
+         return i > 0 && self->tokens[i - 1].type == TOK_WORD
+   return false
+
+static bool Line*.isMainFunction():
+   for (int i = 0; i < self->count; i++):
+      TokenType type = self->tokens[i].type
+      if type == TOK_ASSIGN:
+         return false
+      if type == TOK_LPAREN:
+         if i > 0 && self->tokens[i - 1].type == TOK_WORD:
+            Token nameTok = self->tokens[i - 1]
+            return sliceEquals(nameTok.start, nameTok.length, "main")
+         return false
+   return false
+
+static void Line*.emitTokensRange(FILE* out, int startIdx, int endIdx, bool stripTrailingColon):
+   bool wrapCondition = false
+   bool suppressSpace = false
+
+   for (int t = startIdx; t < endIdx; t++):
+      Token tok = self->tokens[t]
+      Token next = tok
+      if t + 1 < endIdx:
+         next = self->tokens[t + 1]
+
+      if stripTrailingColon && t == endIdx - 1 && tok.type == TOK_COLON && self->opensBlock:
+         break
+
+      if tok.spaceBefore && !suppressSpace && t > startIdx:
+         fputc(' ', out)
+      suppressSpace = false
+
+      if tok.type == TOK_KW_NULL:
+         fprintf(out, "NULL")
+      else:
+         fprintf(out, "%.*s", tok.length, tok.start)
+
+      if tok.type == TOK_KW_COND && next.type != TOK_LPAREN:
+         fprintf(out, " (")
+         wrapCondition = true
+         suppressSpace = true
+
+   if wrapCondition:
+      fputc(')', out)
+
+static void Line*.emitExportHeaderAndInterface(FILE* outH, FILE* outE):
+   int startIdx = 1
+   if startIdx >= self->count:
+      return
+
+   Token first = self->tokens[startIdx]
+
+   /// Exported function prototype / definition
+   if self.isFunctionSignature():
+      int endIdx = self->count
+      if self->opensBlock:
+         endIdx -= 1
+
+      if outH != null:
+         self.emitTokensRange(outH, startIdx, endIdx, false)
+         fprintf(outH, ";\n")
+
+      if outE != null:
+         fprintf(outE, "fn ")
+         self.emitTokensRange(outE, startIdx, endIdx, false)
+         fprintf(outE, "\n")
+      return
+
+   /// Exported type (single-line typedef/struct/enum)
+   if isTypeKeywordToken(first):
+      if outH != null:
+         self.emitTokensRange(outH, startIdx, self->count, true)
+         Token last = self->tokens[self->count - 1]
+         if !self->opensBlock && !isSemiToken(last):
+            fputc(';', outH)
+         fputc('\n', outH)
+
+      if outE != null:
+         fprintf(outE, "type ")
+         self.emitTokensRange(outE, startIdx, self->count, true)
+         fprintf(outE, "\n")
+      return
+
+   /// Exported global variable -> 'extern <type> <name>;' in .h
+   int assignIdx = -1
+   for (int i = startIdx; i < self->count; i++):
+      if self->tokens[i].type == TOK_ASSIGN:
+         assignIdx = i
+         break
+
+   int declEnd = self->count
+   if assignIdx >= 0:
+      declEnd = assignIdx
+
+   if outH != null:
+      fprintf(outH, "extern ")
+      self.emitTokensRange(outH, startIdx, declEnd, false)
+      Token lastDecl = self->tokens[declEnd - 1]
+      if !isSemiToken(lastDecl):
+         fputc(';', outH)
+      fprintf(outH, "\n")
+
+   if outE != null:
+      fprintf(outE, "var ")
+      self.emitTokensRange(outE, startIdx, declEnd, false)
+      fprintf(outE, "\n")
+
+static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const char* headerIncludeName):
+   if outH != null && headerIncludeName != null:
+      fprintf(outC, "#include \"%s\"\n\n", headerIncludeName)
+
    int currentDepth = 0
    bool explicitBraceStack[128]
    for (int s = 0; s < 128; s++):
       explicitBraceStack[s] = false
+
+   bool inExportedTypeBlock = false
+   int pendingDocStart = -1
+   int pendingDocEnd = -1
 
    for (int i = 0; i < self->count; i++):
       Line line = self->items[i]
@@ -25,55 +159,115 @@ void LineList*.emitC(FILE* out):
          int targetDepth = self.nextCodeDepth(i)
          while currentDepth > targetDepth:
             if !explicitBraceStack[currentDepth]:
-               printIndent(out, currentDepth - 1)
-               fprintf(out, "}\n")
+               FILE* targetOut = outC
+               if inExportedTypeBlock && outH != null:
+                  targetOut = outH
+               printIndent(targetOut, currentDepth - 1)
+               fprintf(targetOut, "}\n")
             currentDepth -= 1
-         fputc('\n', out)
+         if currentDepth == 0:
+            inExportedTypeBlock = false
+         fputc('\n', outC)
          continue
 
       /// Close any indented blocks that ended before this line's depth
       while currentDepth > line.depth:
          if !explicitBraceStack[currentDepth]:
-            printIndent(out, currentDepth - 1)
-            fprintf(out, "}\n")
+            FILE* targetOut = outC
+            if inExportedTypeBlock && outH != null:
+               targetOut = outH
+            printIndent(targetOut, currentDepth - 1)
+            fprintf(targetOut, "}\n")
          currentDepth -= 1
 
-      printIndent(out, line.depth)
+      if currentDepth == 0 && inExportedTypeBlock && line.tokens[0].type != TOK_RBRACE:
+         inExportedTypeBlock = false
 
-      bool wrapCondition = false
-      bool suppressSpace = false
+      /// Track consecutive doc comments at root level so they carry into .h if followed by export
+      if line.depth == 0 && line.tokens[0].type == TOK_DOC_COMMENT:
+         if pendingDocStart < 0:
+            pendingDocStart = i
+         pendingDocEnd = i
 
-      for (int t = 0; t < line.count; t++):
-         Token tok = line.tokens[t]
-         Token next = tok
-         if t + 1 < line.count:
-            next = line.tokens[t + 1]
+      /// Handle 'import' lines at root level (emitted as #include in .c)
+      if line.tokens[0].type == TOK_KW_IMPORT:
+         if line.depth != 0:
+            fprintf(stderr, "Line %d: 'import' is only allowed at the root level.\n", line.srcLine)
+            exit(1)
+         pendingDocStart = -1
+         pendingDocEnd = -1
+         continue
 
-         /// Skip trailing ':' because opensBlock emits ' {' below
-         if t == line.count - 1 && tok.type == TOK_COLON && line.opensBlock:
-            break
+      bool isRootExport = (line.depth == 0 && line.tokens[0].type == TOK_KW_EXPORT)
+      if isRootExport:
+         if pendingDocStart >= 0 && outH != null:
+            for (int d = pendingDocStart; d <= pendingDocEnd; d++):
+               Line docLine = self->items[d]
+               if !docLine.isBlank:
+                  (&docLine).emitTokensRange(outH, 0, docLine.count, false)
+                  fputc('\n', outH)
+         pendingDocStart = -1
+         pendingDocEnd = -1
 
-         if tok.spaceBefore && !suppressSpace:
-            fputc(' ', out)
-         suppressSpace = false
+         (&line).emitExportHeaderAndInterface(outH, outE)
 
-         if tok.type == TOK_KW_NULL:
-            fprintf(out, "NULL")
+         if line.count > 1 && isTypeKeywordToken(line.tokens[1]):
+            if line.opensBlock:
+               inExportedTypeBlock = true
+            if outH != null:
+               continue
+      else if line.depth == 0 && line.tokens[0].type != TOK_DOC_COMMENT:
+         pendingDocStart = -1
+         pendingDocEnd = -1
+
+      /// Route closing '}' of a multi-line exported typedef/struct to .h
+      if inExportedTypeBlock && outH != null:
+         printIndent(outH, line.depth)
+         (&line).emitTokensRange(outH, 0, line.count, true)
+         if line.opensBlock:
+            if !line.explicitBrace:
+               fprintf(outH, " {")
+            fprintf(outH, "\n")
+            currentDepth = line.depth + 1
+            if currentDepth < 128:
+               explicitBraceStack[currentDepth] = line.explicitBrace
          else:
-            fprintf(out, "%.*s", tok.length, tok.start)
+            Token last = line.tokens[line.count - 1]
+            bool skipSemi = last.type == TOK_DOC_COMMENT || isSemiToken(last) || last.type == TOK_COMMA || last.type == TOK_RBRACE || line.tokens[0].start[0] == '#'
+            if !skipSemi:
+               fputc(';', outH)
+            fputc('\n', outH)
+         if line.depth == 0 && line.tokens[0].type == TOK_RBRACE:
+            inExportedTypeBlock = false
+         continue
 
-         if tok.type == TOK_KW_COND && next.type != TOK_LPAREN:
-            fprintf(out, " (")
-            wrapCondition = true
-            suppressSpace = true
+      /// Determine whether to auto-prepend 'static' on root-level non-exported functions/globals
+      int emitStartIdx = 0
+      if isRootExport:
+         emitStartIdx = 1
 
-      if wrapCondition:
-         fputc(')', out)
+      bool autoStatic = false
+      if line.depth == 0 && !isRootExport && emitStartIdx < line.count:
+         Token first = line.tokens[emitStartIdx]
+         bool isDirective = (first.start[0] == '#')
+         bool isDoc = (first.type == TOK_DOC_COMMENT)
+         bool isBrace = (first.type == TOK_LBRACE || first.type == TOK_RBRACE)
+         bool isType = isTypeKeywordToken(first)
+         bool isStorage = isStorageSpecifierToken(first)
+
+         if !isDirective && !isDoc && !isBrace && !isType && !isStorage && !(&line).isMainFunction():
+            autoStatic = true
+
+      printIndent(outC, line.depth)
+      if autoStatic:
+         fprintf(outC, "static ")
+
+      (&line).emitTokensRange(outC, emitStartIdx, line.count, true)
 
       if line.opensBlock:
          if !line.explicitBrace:
-            fprintf(out, " {")
-         fprintf(out, "\n")
+            fprintf(outC, " {")
+         fprintf(outC, "\n")
          currentDepth = line.depth + 1
          if currentDepth < 128:
             explicitBraceStack[currentDepth] = line.explicitBrace
@@ -81,13 +275,15 @@ void LineList*.emitC(FILE* out):
          Token last = line.tokens[line.count - 1]
          bool skipSemi = last.type == TOK_DOC_COMMENT || isSemiToken(last) || last.type == TOK_COMMA || last.type == TOK_RBRACE || line.tokens[0].start[0] == '#'
          if !skipSemi:
-            fputc(';', out)
-         fputc('\n', out)
+            fputc(';', outC)
+         fputc('\n', outC)
 
    /// Close any remaining blocks at EOF
    while currentDepth > 0:
       if !explicitBraceStack[currentDepth]:
-         printIndent(out, currentDepth - 1)
-         fprintf(out, "}\n")
+         printIndent(outC, currentDepth - 1)
+         fprintf(outC, "}\n")
       currentDepth -= 1
-      
+
+void LineList*.emitC(FILE* out):
+   emitModule(self, out, null, null, null)
