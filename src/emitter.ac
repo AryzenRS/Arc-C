@@ -7,7 +7,7 @@ static void printIndent(FILE* out, int depth):
    for (int i = 0; i < totalSpaces; i++):
       fputc(' ', out)
 
-static void emitLineDirective(FILE* out, int srcLine, const char* srcFile):
+static void emitLineDirective(FILE* out, int srcLine, const char* srcFile): 
    fprintf(out, "#line %d \"", srcLine)
    for (int i = 0; srcFile[i] != '\0'; i++):
       char c = srcFile[i]

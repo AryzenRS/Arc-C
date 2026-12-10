@@ -111,6 +111,19 @@ static bool isMSVCCompiler(const char* compilerPath):
    if sliceEquals(base, baseLen, "CL.EXE"): return true
    return false
 
+static const char* getTempDir():
+   const char* tmp = getenv("TMPDIR")
+   if tmp != null && tmp[0] != '\0':
+      return tmp
+   tmp = getenv("TEMP")
+   if tmp != null && tmp[0] != '\0':
+      return tmp
+   #if defined(_WIN32)
+   return "."
+   #else
+   return "/tmp"
+   #endif
+
 static int invokeCCompilerMulti(const char* compiler, StringList* cFiles, const char* exeOutPath, const char* tempObjPath, StringList* graphFlags, char** extraFlags, int extraFlagCount):
    TextBuffer cmd = makeTextBuffer()
 
@@ -121,19 +134,25 @@ static int invokeCCompilerMulti(const char* compiler, StringList* cFiles, const 
 
    if isMSVCCompiler(compiler):
       (&cmd).appendStr(" /nologo")
+      if exeOutPath == null:
+         (&cmd).appendStr(" /Zs")
       for (int i = 0; i < cFiles->count; i++):
          (&cmd).appendChar(' ')
          (&cmd).appendQuoted(cFiles->items[i])
-      (&cmd).appendStr(" /Fe:")
-      (&cmd).appendQuoted(exeOutPath)
-      (&cmd).appendStr(" /Fo:")
-      (&cmd).appendQuoted(tempObjPath)
+      if exeOutPath != null:
+         (&cmd).appendStr(" /Fe:")
+         (&cmd).appendQuoted(exeOutPath)
+         (&cmd).appendStr(" /Fo:")
+         (&cmd).appendQuoted(tempObjPath)
    else:
+      if exeOutPath == null:
+         (&cmd).appendStr(" -fsyntax-only")
       for (int i = 0; i < cFiles->count; i++):
          (&cmd).appendChar(' ')
          (&cmd).appendQuoted(cFiles->items[i])
-      (&cmd).appendStr(" -o ")
-      (&cmd).appendQuoted(exeOutPath)
+      if exeOutPath != null:
+         (&cmd).appendStr(" -o ")
+         (&cmd).appendQuoted(exeOutPath)
 
    for (int i = 0; i < graphFlags->count; i++):
       (&cmd).appendChar(' ')

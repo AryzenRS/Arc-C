@@ -1,16 +1,23 @@
 {
   "name": "arcc-lang",
   "displayName": "Arc-C",
-  "description": "Syntax highlighting and editor support for Arc-C (.ac)",
+  "description": "Syntax highlighting and live compiler diagnostics for Arc-C.",
   "version": "0.0.1",
-  "publisher": "local",
-  "license": "MIT",
+  "publisher": "arcc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aryzen/Arc-C"
+  },
   "engines": {
     "vscode": "^1.75.0"
   },
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": [
+    "onLanguage:arcc"
+  ],
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
@@ -32,6 +39,16 @@
         "scopeName": "source.arcc",
         "path": "./syntaxes/arcc.tmLanguage.json"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Arc-C",
+      "properties": {
+        "arcc.compilerPath": {
+          "type": "string",
+          "default": "arcc",
+          "description": "Path to the arcc compiler binary (auto-detects ./arcc in the workspace root if left as 'arcc')."
+        }
+      }
+    }
   }
 }

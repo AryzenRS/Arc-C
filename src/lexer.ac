@@ -291,6 +291,6 @@ LineList tokenize(const char* bufferStart):
                firstTokenOnLine = true
 
       if current.count > 0:
-         finalizeAndStoreLine(&list, current)
+         finalizeAndStoreLine(&list, current) 
 
    return list

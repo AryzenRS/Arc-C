@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <dirent.h>
+#endif
 
 bring "types.ac"
 bring "loader.ac"
@@ -11,12 +14,102 @@ bring "emitter.ac"
 bring "modules.ac"
 bring "driver.ac"
 
+
 // ============================================================================
 // MAIN ENTRY
 // ============================================================================
 
 static void printUsage():
-   fprintf(stderr, "Usage: arcc <file.ac> [-o <out|out.c>] [--cc <compiler>] [c-flags...]\n")
+   fprintf(stderr, "Usage: arcc <file.ac> [-o <out|out.c> | --check] [--cc <compiler>] [c-flags...]\n")
+
+static bool fileBringsTarget(const char* candidateFile, const char* candidateDir, const char* targetReal):
+   FILE* f = fopen(candidateFile, "rb")
+   if f == null:
+      return false
+
+   char line[1024]
+   while fgets(line, 1024, f) != null:
+      char* p = line
+      while *p == ' ' || *p == '\t':
+         p += 1
+      if strncmp(p, "bring", 5) == 0 && (p[5] == ' ' || p[5] == '\t'):
+         char* q1 = strchr(p + 5, '"')
+         if q1 != null:
+            char* q2 = strchr(q1 + 1, '"')
+            if q2 != null:
+               int relLen = (int)(q2 - (q1 + 1))
+               char relPath[512]
+               if relLen > 0 && relLen < 512:
+                  memcpy(relPath, q1 + 1, (size_t)relLen)
+                  relPath[relLen] = '\0'
+                  char* joined = joinDirAndFile(candidateDir, relPath)
+                  char resolvedBuf[4096]
+                  bool matched = false
+                  #if !defined(_WIN32)
+                  if realpath(joined, resolvedBuf) != null && strcmp(resolvedBuf, targetReal) == 0:
+                     matched = true
+                  #endif
+                  free(joined)
+                  if matched:
+                     fclose(f)
+                     return true
+
+   fclose(f)
+   return false
+
+static bool scanDirForBringHost(const char* dirPath, const char* targetReal, char* outHost):
+   if dirPath == null || dirPath[0] == '\0':
+      return false
+   #if defined(_WIN32)
+   return false
+   #else
+   DIR* dir = opendir(dirPath)
+   if dir == null:
+      return false
+   struct dirent* ent = readdir(dir)
+   while ent != null:
+      const char* name = ent->d_name
+      size_t len = strlen(name)
+      if len > 3 && strcmp(name + len - 3, ".ac") == 0:
+         char* candidate = joinDirAndFile(dirPath, name)
+         if fileBringsTarget(candidate, dirPath, targetReal):
+            snprintf(outHost, 4096, "%s", candidate)
+            free(candidate)
+            closedir(dir)
+            return true
+         free(candidate)
+      ent = readdir(dir)
+   closedir(dir)
+   return false
+   #endif
+
+static void resolveBringRoot(const char* inputPath, char* outRoot):
+   snprintf(outRoot, 4096, "%s", inputPath)
+   #if !defined(_WIN32)
+   char currentReal[4096]
+   if realpath(inputPath, currentReal) == null:
+      return
+   snprintf(outRoot, 4096, "%s", currentReal)
+
+   int hops = 0
+   while hops < 16:
+      char* dir = extractParentDir(currentReal)
+      char hostBuf[4096]
+      bool found = scanDirForBringHost(dir, currentReal, hostBuf)
+      if !found && dir[0] != '\0':
+         char* parentDir = extractParentDir(dir)
+         if parentDir[0] != '\0' && strcmp(parentDir, dir) != 0:
+            found = scanDirForBringHost(parentDir, currentReal, hostBuf)
+         free(parentDir)
+      free(dir)
+      if !found:
+         break
+      if realpath(hostBuf, currentReal) == null:
+         snprintf(outRoot, 4096, "%s", hostBuf)
+         break
+      snprintf(outRoot, 4096, "%s", currentReal)
+      hops += 1
+   #endif
 
 int main(int argc, char** argv):
    if argc < 2:
@@ -26,6 +119,8 @@ int main(int argc, char** argv):
    const char* inputPath = null
    const char* outputPath = null
    const char* cliCompiler = null
+
+   bool checkOnly = false
 
    char** extraFlags = malloc(sizeof(char*) * (size_t)argc)
    if extraFlags == null:
@@ -39,6 +134,8 @@ int main(int argc, char** argv):
          printUsage()
          extraFlags.free()
          return 0
+      else if strcmp(arg, "--check") == 0:
+         checkOnly = true
       else if strcmp(arg, "-o") == 0:
          if i + 1 >= argc:
             fprintf(stderr, "Missing output path after -o.\n")
@@ -65,6 +162,47 @@ int main(int argc, char** argv):
       return 1
 
    BuildGraph graph = makeBuildGraph()
+
+   /// Mode 0: Syntax & type check only (--check) with #line diagnostics
+   if checkOnly:
+      char checkTarget[4096]
+      resolveBringRoot(inputPath, checkTarget)
+
+      const char* tmpDir = getTempDir()
+      TextBuffer tmpInc = makeTextBuffer()
+      (&tmpInc).appendSlice("-I", 2)
+      (&tmpInc).appendStr(tmpDir)
+      (&graph.ccFlags).addUniqueCopy(tmpInc.data)
+      tmpInc.data.free()
+
+      char* inputDir = extractParentDir(checkTarget)
+      if inputDir[0] != '\0':
+         TextBuffer srcInc = makeTextBuffer()
+         (&srcInc).appendSlice("-I", 2)
+         (&srcInc).appendStr(inputDir)
+         (&graph.ccFlags).addUniqueCopy(srcInc.data)
+         srcInc.data.free()
+
+      char* tempCPath = joinDirAndFile(tmpDir, "arcc_check.tmp.c")
+      if !compileModuleUnit(checkTarget, tmpDir, tempCPath, true, &graph, null):
+         remove(tempCPath)
+         tempCPath.free()
+         inputDir.free()
+         (&graph).freeGraph()
+         extraFlags.free()
+         return 1
+
+      const char* compiler = resolveCCompiler(cliCompiler)
+      int ccStatus = invokeCCompilerMulti(compiler, &graph.cFiles, null, null, &graph.ccFlags, extraFlags, extraFlagCount)
+
+      remove(tempCPath)
+      tempCPath.free()
+      inputDir.free()
+      (&graph).freeGraph()
+      extraFlags.free()
+      if ccStatus != 0:
+         return 1
+      return 0
 
    /// Mode 1: Default output (<input>.c) or explicit .c target (-o foo.c)
    if outputPath == null || endsWith(outputPath, ".c"):
