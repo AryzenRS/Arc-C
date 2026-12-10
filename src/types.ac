@@ -47,6 +47,7 @@ typedef struct {
 typedef struct {
    int depth
    int srcLine
+   const char* srcFile
    bool isBlank
    bool opensBlock
    bool explicitBrace
@@ -56,23 +57,25 @@ typedef struct {
 } Line
 
 typedef struct {
+   char** items
+   int count
+   int capacity
+} StringList
+
+typedef struct {
    Line* items
    int count
    int capacity
+   StringList sourceFiles
 } LineList
 
 typedef struct {
    const char* cursor
    int line
+   const char* currentFile
    int indentWidth
    int parenDepth
 } Lexer
-
-typedef struct {
-   char** items
-   int count
-   int capacity
-} StringList
 
 typedef struct {
    StringList visitedPaths
@@ -103,10 +106,11 @@ static Token makeToken(TokenType type, const char* start, int length, bool space
 static Token makeSyntheticToken(TokenType type, const char* text, bool spaceBefore):
    return makeToken(type, text, (int)strlen(text), spaceBefore)
 
-static Line makeLine(int depth, int srcLine, bool isBlank):
+static Line makeLine(int depth, int srcLine, const char* srcFile, bool isBlank):
    Line line
    line.depth = depth
    line.srcLine = srcLine
+   line.srcFile = srcFile
    line.isBlank = isBlank
    line.opensBlock = false
    line.explicitBrace = false
@@ -161,6 +165,13 @@ static void StringList*.addUniqueCopy(const char* str):
       return
    self.addOwned(copyCString(str))
 
+static const char* StringList*.internStr(const char* str):
+   for (int i = 0; i < self->count; i++):
+      if strcmp(self->items[i], str) == 0:
+         return self->items[i]
+   self.addOwned(copyCString(str))
+   return self->items[self->count - 1]
+
 static void StringList*.freeAllStrings():
    for (int i = 0; i < self->count; i++):
       self->items[i].free()
@@ -209,3 +220,4 @@ void LineList*.freeAll():
    self->items = null
    self->count = 0
    self->capacity = 0
+   (&self->sourceFiles).freeAllStrings()

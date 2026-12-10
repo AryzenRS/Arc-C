@@ -7,6 +7,16 @@ static void printIndent(FILE* out, int depth):
    for (int i = 0; i < totalSpaces; i++):
       fputc(' ', out)
 
+static void emitLineDirective(FILE* out, int srcLine, const char* srcFile):
+   fprintf(out, "#line %d \"", srcLine)
+   for (int i = 0; srcFile[i] != '\0'; i++):
+      char c = srcFile[i]
+      if c == '\\':
+         fputc('/', out)
+      else:
+         fputc(c, out)
+   fprintf(out, "\"\n")
+
 static int LineList*.nextCodeDepth(int index):
    for (int i = index + 1; i < self->count; i++):
       if !self->items[i].isBlank: return self->items[i].depth
@@ -139,7 +149,7 @@ static void Line*.emitExportHeaderAndInterface(FILE* outH, FILE* outE):
       self.emitTokensRange(outE, startIdx, declEnd, false)
       fprintf(outE, "\n")
 
-static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const char* headerIncludeName):
+static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const char* headerIncludeName, bool emitLineDirectives):
    if outH != null && headerIncludeName != null:
       fprintf(outC, "#include \"%s\"\n\n", headerIncludeName)
 
@@ -151,6 +161,8 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
    bool inExportedTypeBlock = false
    int pendingDocStart = -1
    int pendingDocEnd = -1
+   int lastEmittedLine = -1
+   const char* lastEmittedFile = null
 
    for (int i = 0; i < self->count; i++):
       Line line = self->items[i]
@@ -241,6 +253,14 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
             inExportedTypeBlock = false
          continue
 
+      /// Emit #line directive when compiling directly to an executable
+      if emitLineDirectives && line.srcFile != null && line.srcFile[0] != '\0':
+         bool fileChanged = (lastEmittedFile == null || strcmp(line.srcFile, lastEmittedFile) != 0)
+         if fileChanged || line.srcLine != lastEmittedLine:
+            emitLineDirective(outC, line.srcLine, line.srcFile)
+            lastEmittedLine = line.srcLine
+            lastEmittedFile = line.srcFile
+
       /// Determine whether to auto-prepend 'static' on root-level non-exported functions/globals
       int emitStartIdx = 0
       if isRootExport:
@@ -286,4 +306,4 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
       currentDepth -= 1
 
 void LineList*.emitC(FILE* out):
-   emitModule(self, out, null, null, null)
+   emitModule(self, out, null, null, null, false)

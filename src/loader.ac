@@ -43,6 +43,13 @@ static void TextBuffer*.appendChar(char c):
    tmp[0] = c
    self.appendSlice(tmp, 1)
 
+static void emitSourceMarker(TextBuffer* out, int lineNum, const char* filePath):
+   char numBuf[32]
+   sprintf(numBuf, "\x01%d \"", lineNum)
+   out.appendSlice(numBuf, (int)strlen(numBuf))
+   out.appendSlice(filePath, (int)strlen(filePath))
+   out.appendSlice("\"\n", 2)
+
 static BringHistory makeBringHistory():
    BringHistory hist
    hist.paths = null
@@ -165,6 +172,8 @@ static void expandBringsRecursive(const char* filePath, BringHistory* history, T
       fprintf(stderr, "Failed to load file: %s\n", canonical)
       exit(1)
 
+   emitSourceMarker(out, 1, canonical)
+
    const char* cursor = raw
    int lineNum = 1
    while *cursor != '\0':
@@ -188,6 +197,7 @@ static void expandBringsRecursive(const char* filePath, BringHistory* history, T
 
          if out->count > beforeCount && out->data[out->count - 1] != '\n':
             out.appendChar('\n')
+         emitSourceMarker(out, lineNum + 1, canonical)
       else:
          out.appendSlice(lineStart, lineLen)
          if hasNewline:

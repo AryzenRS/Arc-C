@@ -234,7 +234,7 @@ static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringL
 
    raw.free()
 
-static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const char* explicitCPath, BuildGraph* graph, StringList* parentHeaderIncludes):
+static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const char* explicitCPath, bool emitLineDirectives, BuildGraph* graph, StringList* parentHeaderIncludes):
    char* canonical = realpath(inputAcPath, null)
    if canonical == null:
       fprintf(stderr, "Failed to resolve file: %s\n", inputAcPath)
@@ -293,7 +293,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
       if targetLen > 2 && memcmp(resolvedTarget + targetLen - 2, ".e", 2) == 0:
          parseInterfaceFile(resolvedTarget, graph, &importedHeaders)
       else:
-         if !compileModuleUnit(resolvedTarget, outDir, null, graph, &importedHeaders):
+         if !compileModuleUnit(resolvedTarget, outDir, null, emitLineDirectives, graph, &importedHeaders):
             resolvedTarget.free()
             (&importedHeaders).freeAllStrings()
             (&lines).freeAll()
@@ -358,7 +358,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
    if importedHeaders.count > 0:
       fputc('\n', outC)
 
-   emitModule(&lines, outC, outH, outE, selfHeaderInclude)
+   emitModule(&lines, outC, outH, outE, selfHeaderInclude, emitLineDirectives)
 
    outC.fclose()
    if outH != null:

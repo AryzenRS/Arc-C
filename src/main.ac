@@ -82,7 +82,7 @@ int main(int argc, char** argv):
          (&graph.ccFlags).addUniqueCopy(incFlag.data)
          incFlag.data.free()
 
-      bool ok = compileModuleUnit(inputPath, outDir, targetCPath, &graph, null)
+      bool ok = compileModuleUnit(inputPath, outDir, targetCPath, false, &graph, null)
 
       outDir.free()
       if ownedCPath != null:
@@ -104,7 +104,7 @@ int main(int argc, char** argv):
    char* tempCPath = buildTempPath(outputPath, ".arcc.tmp.c")
    char* tempObjPath = buildTempPath(outputPath, ".arcc.tmp.obj")
 
-   if !compileModuleUnit(inputPath, outDir, tempCPath, &graph, null):
+   if !compileModuleUnit(inputPath, outDir, tempCPath, true, &graph, null):
       outDir.free()
       tempCPath.free()
       tempObjPath.free()

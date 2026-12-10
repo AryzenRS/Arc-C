@@ -152,6 +152,7 @@ LineList tokenize(const char* bufferStart):
    Lexer lex
    lex.cursor = bufferStart
    lex.line = 1
+   lex.currentFile = null
    lex.indentWidth = 0
    lex.parenDepth = 0
 
@@ -159,8 +160,41 @@ LineList tokenize(const char* bufferStart):
    list.items = null
    list.count = 0
    list.capacity = 0
+   list.sourceFiles = makeStringList()
 
    while *lex.cursor != '\0':
+      /// 0. Process internal source-location markers injected across 'bring' splices
+      if *lex.cursor == '\x01':
+         lex.cursor += 1
+         int parsedLine = 0
+         while isDigit(*lex.cursor):
+            parsedLine = parsedLine * 10 + (*lex.cursor - '0')
+            lex.cursor += 1
+         if *lex.cursor == ' ':
+            lex.cursor += 1
+         if *lex.cursor == '"':
+            lex.cursor += 1
+            const char* pathStart = lex.cursor
+            while *lex.cursor != '"' && *lex.cursor != '\0' && *lex.cursor != '\n':
+               lex.cursor += 1
+            int pathLen = (int)(lex.cursor - pathStart)
+            if *lex.cursor == '"':
+               lex.cursor += 1
+            char* tmpPath = malloc((size_t)(pathLen + 1))
+            if tmpPath == null:
+               fprintf(stderr, "Out of memory parsing source marker.\n")
+               exit(1)
+            memcpy(tmpPath, pathStart, (size_t)pathLen)
+            tmpPath[pathLen] = '\0'
+            lex.currentFile = (&list.sourceFiles).internStr(tmpPath)
+            tmpPath.free()
+         while *lex.cursor != '\n' && *lex.cursor != '\0':
+            lex.cursor += 1
+         if *lex.cursor == '\n':
+            lex.cursor += 1
+         lex.line = parsedLine
+         continue
+
       /// 1. Measure leading indentation
       int spaces = 0
       while *lex.cursor == ' ' || *lex.cursor == '\t' || *lex.cursor == '\r':
@@ -173,7 +207,7 @@ LineList tokenize(const char* bufferStart):
 
       /// 2. Preserve blank lines
       if *lex.cursor == '\n':
-         Line blank = makeLine(0, lex.line, true)
+         Line blank = makeLine(0, lex.line, lex.currentFile, true)
          (&list).addLine(blank)
          lex.cursor += 1
          lex.line += 1
@@ -206,7 +240,7 @@ LineList tokenize(const char* bufferStart):
       if lex.indentWidth > 0:
          lineDepth = spaces / lex.indentWidth
 
-      Line current = makeLine(lineDepth, lex.line, false)
+      Line current = makeLine(lineDepth, lex.line, lex.currentFile, false)
 
       /// 5. Scan tokens until logical end-of-line (staying on same Line while parenDepth > 0)
       bool firstTokenOnLine = true
@@ -253,7 +287,7 @@ LineList tokenize(const char* bufferStart):
                current.opensBlock = true
                (&list).addLine(current)
 
-               current = makeLine(current.depth + 1, lex.line, false)
+               current = makeLine(current.depth + 1, lex.line, lex.currentFile, false)
                firstTokenOnLine = true
 
       if current.count > 0:
