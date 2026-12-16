@@ -16,6 +16,7 @@ typedef enum {
    TOK_KW_NULL,
    TOK_KW_FEAT,
    TOK_KW_EXPORT,
+   TOK_KW_PREFIX,
    TOK_KW_IMPORT,
    TOK_KW_DEFER,
    TOK_KW_OVERLOAD,

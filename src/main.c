@@ -19,6 +19,7 @@ typedef enum {
    TOK_KW_NULL,
    TOK_KW_FEAT,
    TOK_KW_EXPORT,
+   TOK_KW_PREFIX,
    TOK_KW_IMPORT,
    TOK_KW_DEFER,
    TOK_KW_OVERLOAD,
@@ -596,6 +597,9 @@ static TokenType classifyWord(const char* start, int length) {
    }
    if (sliceEquals(start, length, "export")) {
       return TOK_KW_EXPORT;
+   }
+   if (sliceEquals(start, length, "prefix")) {
+      return TOK_KW_PREFIX;
    }
    if (sliceEquals(start, length, "import")) {
       return TOK_KW_IMPORT;
@@ -2548,7 +2552,7 @@ int main(int argc, char** argv) {
       addUniqueCopy((&graph.ccFlags), tmpInc.data);
       free(tmpInc.data);
 
-      char* inputDir = extractParentDir(inputPath);
+      char* inputDir = extractParentDir(checkTarget);
       if (inputDir[0] != '\0') {
          TextBuffer srcInc = makeTextBuffer();
          appendSlice((&srcInc), "-I", 2);
@@ -2558,7 +2562,7 @@ int main(int argc, char** argv) {
       }
 
       char* tempCPath = joinDirAndFile(tmpDir, "arcc_check.tmp.c");
-      if (!compileModuleUnit(inputPath, tmpDir, tempCPath, true, &graph, NULL)) {
+      if (!compileModuleUnit(checkTarget, tmpDir, tempCPath, true, &graph, NULL)) {
          remove(tempCPath);
          free(tempCPath);
          free(inputDir);
@@ -2645,6 +2649,10 @@ int main(int argc, char** argv) {
    free(tempObjPath);
    freeGraph((&graph));
    free(extraFlags);
+
+   if (true) {
+      int foo = 0;
+   }
 
    if (ccStatus != 0) {
       return 1;

@@ -28,7 +28,8 @@
         ],
         "extensions": [
           ".ac",
-          ".arcc"
+          ".arcc",
+          ".e"
         ],
         "configuration": "./language-configuration.json"
       }
