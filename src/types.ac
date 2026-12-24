@@ -84,6 +84,15 @@ typedef struct {
    StringList ccFlags
 } BuildGraph
 
+typedef struct {
+   char* modPrefix
+   bool hasExports
+   StringList exportedSymbols
+   StringList importedNamespaces
+   StringList importedCPrefixes
+   bool hadError
+} ModuleInfo
+
 // Forward declarations
 char* loadInFile(const char* fileAddress)
 char* loadWithBrings(const char* entryFile)
@@ -180,6 +189,30 @@ static void StringList*.freeAllStrings():
    self->items = null
    self->count = 0
    self->capacity = 0
+
+static ModuleInfo makeModuleInfo():
+   ModuleInfo info
+   info.modPrefix = null
+   info.hasExports = false
+   info.exportedSymbols = makeStringList()
+   info.importedNamespaces = makeStringList()
+   info.importedCPrefixes = makeStringList()
+   info.hadError = false
+   return info
+
+static void ModuleInfo*.addImportNamespace(const char* ns, const char* cPrefix):
+   if ((&self->importedNamespaces).containsStr(ns)):
+      return
+   (&self->importedNamespaces).addUniqueCopy(ns)
+   (&self->importedCPrefixes).addUniqueCopy(cPrefix)
+
+static void ModuleInfo*.freeModuleInfo():
+   if self->modPrefix != null:
+      self->modPrefix.free()
+      self->modPrefix = null
+   (&self->exportedSymbols).freeAllStrings()
+   (&self->importedNamespaces).freeAllStrings()
+   (&self->importedCPrefixes).freeAllStrings()
 
 static void Line*.addToken(Token tok):
    if self->count >= self->capacity:

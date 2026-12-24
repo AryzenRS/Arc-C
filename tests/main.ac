@@ -1,0 +1,13 @@
+#include <stdio.h>
+
+import "phys"
+
+int main():
+   phys::Body* b = phys::createBody(3.0, 4.0)
+   b.phys::move(2.0, -1.0)
+   phys::Vec2 pos = b.phys::getPos()
+   printf("pos: %.1f, %.1f (scale=%d)\n", pos.x, pos.y, phys::globalScale)
+
+
+   phys::destroyBody(b)
+   return 0

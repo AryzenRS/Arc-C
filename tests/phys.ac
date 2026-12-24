@@ -1,0 +1,37 @@
+#include <stdlib.h>
+
+prefix phys
+
+/// Full exported struct layout
+export Type Vec2:
+   float x
+   float y
+
+/// Opaque exported handle (forward-declared in phys.h, defined below in phys.c)
+export Type Body
+
+Type Body:
+   Vec2 pos
+
+/// Private file-scoped helper (should stay static and stay out of .h / .e)
+float clampVal(float v):
+   if v > 100.0: return 100.0
+   return v
+
+export int globalScale = 2
+
+export Body* createBody(float x, float y):
+   Body* b = malloc(sizeof(Body))
+   b->pos.x = x
+   b->pos.y = y
+   return b
+
+export void >Body.move(float dx, float dy):
+   self->pos.x = clampVal(self->pos.x + dx * globalScale)
+   self->pos.y = clampVal(self->pos.y + dy * globalScale)
+
+export Vec2 >Body.getPos():
+   return self->pos
+
+export void destroyBody(Body* b):
+   free(b)

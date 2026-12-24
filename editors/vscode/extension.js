@@ -38,7 +38,9 @@ function runDiagnostics(doc, collection) {
     );
 
     const byFile = new Map();
-    const pushDiag = (targetPath, lineNum, colNum, severity, message) => {
+    const seenOnLine = new Map();
+
+    const pushDiag = (targetPath, lineNum, colNum, severity, message, nextOccurrence = false) => {
       const resolved = path.isAbsolute(targetPath)
         ? targetPath
         : path.resolve(cwd, targetPath);
@@ -52,13 +54,21 @@ function runDiagnostics(doc, collection) {
         const identMatch = message.match(/'([A-Za-z_][A-Za-z0-9_]*)'/);
         if (identMatch) {
           const ident = identMatch[1];
-          if (lineText.slice(col, col + ident.length) === ident) {
+          if (!nextOccurrence && lineText.slice(col, col + ident.length) === ident) {
             endCol = col + ident.length;
           } else {
-            const wordMatch = lineText.match(new RegExp(`\\b${ident}\\b`));
-            if (wordMatch && wordMatch.index !== undefined) {
-              col = wordMatch.index;
+            const regex = new RegExp(`\\b${ident}\\b`, "g");
+            const occKey = `${resolved}:${line}:${ident}`;
+            const skipCount = nextOccurrence ? (seenOnLine.get(occKey) || 0) : 0;
+            let found = null;
+            for (let m = 0; m <= skipCount; m++) {
+              found = regex.exec(lineText);
+              if (!found) break;
+            }
+            if (found) {
+              col = found.index;
               endCol = col + ident.length;
+              if (nextOccurrence) seenOnLine.set(occKey, skipCount + 1);
             } else {
               col = targetDoc.lineAt(line).firstNonWhitespaceCharacterIndex;
               endCol = lineText.length;
@@ -108,7 +118,7 @@ function runDiagnostics(doc, collection) {
       const arccFileMatch = rawLine.match(/^(.+\.ac):(\d+):\s*(.+)$/);
       if (arccFileMatch) {
         const [, file, lineStr, msg] = arccFileMatch;
-        pushDiag(file, Number(lineStr), 1, vscode.DiagnosticSeverity.Error, msg);
+        pushDiag(file, Number(lineStr), 1, vscode.DiagnosticSeverity.Error, msg, true);
         continue;
       }
 
@@ -116,7 +126,7 @@ function runDiagnostics(doc, collection) {
       const arccLineMatch = rawLine.match(/^Line\s+(\d+):\s*(.+)$/);
       if (arccLineMatch) {
         const [, lineStr, msg] = arccLineMatch;
-        pushDiag(filePath, Number(lineStr), 1, vscode.DiagnosticSeverity.Error, msg);
+        pushDiag(filePath, Number(lineStr), 1, vscode.DiagnosticSeverity.Error, msg, true);
       }
     }
 

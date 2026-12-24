@@ -184,7 +184,7 @@ int main(int argc, char** argv):
          srcInc.data.free()
 
       char* tempCPath = joinDirAndFile(tmpDir, "arcc_check.tmp.c")
-      if !compileModuleUnit(checkTarget, tmpDir, tempCPath, true, &graph, null):
+      if !compileModuleUnit(checkTarget, tmpDir, tempCPath, true, &graph, null, null):
          remove(tempCPath)
          tempCPath.free()
          inputDir.free()
@@ -220,7 +220,7 @@ int main(int argc, char** argv):
          (&graph.ccFlags).addUniqueCopy(incFlag.data)
          incFlag.data.free()
 
-      bool ok = compileModuleUnit(inputPath, outDir, targetCPath, false, &graph, null)
+      bool ok = compileModuleUnit(inputPath, outDir, targetCPath, false, &graph, null, null)
 
       outDir.free()
       if ownedCPath != null:
@@ -242,7 +242,7 @@ int main(int argc, char** argv):
    char* tempCPath = buildTempPath(outputPath, ".arcc.tmp.c")
    char* tempObjPath = buildTempPath(outputPath, ".arcc.tmp.obj")
 
-   if !compileModuleUnit(inputPath, outDir, tempCPath, true, &graph, null):
+   if !compileModuleUnit(inputPath, outDir, tempCPath, true, &graph, null, null):
       outDir.free()
       tempCPath.free()
       tempObjPath.free()

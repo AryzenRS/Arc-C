@@ -7,7 +7,7 @@ static void printIndent(FILE* out, int depth):
    for (int i = 0; i < totalSpaces; i++):
       fputc(' ', out)
 
-static void emitLineDirective(FILE* out, int srcLine, const char* srcFile): 
+static void emitLineDirective(FILE* out, int srcLine, const char* srcFile):
    fprintf(out, "#line %d \"", srcLine)
    for (int i = 0; srcFile[i] != '\0'; i++):
       char c = srcFile[i]
@@ -28,6 +28,12 @@ static bool isTypeKeywordToken(Token tok):
    if sliceEquals(tok.start, tok.length, "struct"): return true
    if sliceEquals(tok.start, tok.length, "enum"): return true
    if sliceEquals(tok.start, tok.length, "union"): return true
+   return false
+
+static bool isArcTypeKeywordToken(Token tok):
+   if tok.type != TOK_WORD: return false
+   if sliceEquals(tok.start, tok.length, "Type"): return true
+   if sliceEquals(tok.start, tok.length, "Enum"): return true
    return false
 
 static bool isStorageSpecifierToken(Token tok):
@@ -57,7 +63,155 @@ static bool Line*.isMainFunction():
          return false
    return false
 
-static void Line*.emitTokensRange(FILE* out, int startIdx, int endIdx, bool stripTrailingColon):
+static const char* ModuleInfo*.resolveNamespace(const char* nsStart, int nsLen):
+   if self->modPrefix != null && sliceEquals(nsStart, nsLen, self->modPrefix):
+      return self->modPrefix
+   for (int i = 0; i < self->importedNamespaces.count; i++):
+      if sliceEquals(nsStart, nsLen, self->importedNamespaces.items[i]):
+         return self->importedCPrefixes.items[i]
+   return null
+
+static bool ModuleInfo*.hasExportedSymbol(const char* symStart, int symLen):
+   for (int i = 0; i < self->exportedSymbols.count; i++):
+      if sliceEquals(symStart, symLen, self->exportedSymbols.items[i]):
+         return true
+   return false
+
+static void printPrefixedIdent(FILE* out, const char* prefix, const char* nameStart, int nameLen):
+   int pLen = (int)strlen(prefix)
+   if pLen > 0 && prefix[pLen - 1] == '_':
+      fprintf(out, "%s%.*s", prefix, nameLen, nameStart)
+   else:
+      fprintf(out, "%s_%.*s", prefix, nameLen, nameStart)
+
+static char* makePrefixedCString(const char* prefix, const char* nameStart, int nameLen):
+   int pLen = (int)strlen(prefix)
+   bool hasUnderscore = (pLen > 0 && prefix[pLen - 1] == '_')
+   int extra = 1
+   if hasUnderscore:
+      extra = 0
+   char* out = malloc((size_t)(pLen + extra + nameLen + 1))
+   if out == null:
+      fprintf(stderr, "Out of memory building prefixed symbol.\n")
+      exit(1)
+   memcpy(out, prefix, (size_t)pLen)
+   if !hasUnderscore:
+      out[pLen] = '_'
+   memcpy(out + pLen + extra, nameStart, (size_t)nameLen)
+   out[pLen + extra + nameLen] = '\0'
+   return out
+
+static char* makePlainCString(const char* start, int len):
+   char* out = malloc((size_t)(len + 1))
+   if out == null:
+      fprintf(stderr, "Out of memory copying token.\n")
+      exit(1)
+   memcpy(out, start, (size_t)len)
+   out[len] = '\0'
+   return out
+
+static void Line*.extractExportedSymbolFromLine(ModuleInfo* info):
+   int startIdx = 1
+   if startIdx >= self->count:
+      return
+
+   Token first = self->tokens[startIdx]
+
+   /// export Type Foo / export Type Foo: / export Enum Foo:
+   if isArcTypeKeywordToken(first):
+      if startIdx + 1 < self->count && self->tokens[startIdx + 1].type == TOK_WORD:
+         Token nameTok = self->tokens[startIdx + 1]
+         char* sym = makePlainCString(nameTok.start, nameTok.length)
+         (&info->exportedSymbols).addUniqueCopy(sym)
+         sym.free()
+      return
+
+   /// export <ret> fnName(...)
+   if self.isFunctionSignature():
+      for (int i = startIdx; i < self->count; i++):
+         if self->tokens[i].type == TOK_LPAREN && i > startIdx && self->tokens[i - 1].type == TOK_WORD:
+            Token fnTok = self->tokens[i - 1]
+            char* sym = makePlainCString(fnTok.start, fnTok.length)
+            (&info->exportedSymbols).addUniqueCopy(sym)
+            sym.free()
+            return
+      return
+
+   /// export typedef ... Name (single-line)
+   if isTypeKeywordToken(first):
+      if !self->opensBlock:
+         for (int i = self->count - 1; i >= startIdx; i--):
+            if self->tokens[i].type == TOK_WORD:
+               Token typeTok = self->tokens[i]
+               char* sym = makePlainCString(typeTok.start, typeTok.length)
+               (&info->exportedSymbols).addUniqueCopy(sym)
+               sym.free()
+               return
+      return
+
+   /// export <type> varName [= ...]
+   int limit = self->count
+   for (int i = startIdx; i < self->count; i++):
+      if self->tokens[i].type == TOK_ASSIGN:
+         limit = i
+         break
+   for (int i = limit - 1; i >= startIdx; i--):
+      if self->tokens[i].type == TOK_WORD:
+         Token varTok = self->tokens[i]
+         char* sym = makePlainCString(varTok.start, varTok.length)
+         (&info->exportedSymbols).addUniqueCopy(sym)
+         sym.free()
+         return
+
+static void collectModuleInfo(LineList* self, ModuleInfo* info):
+   bool inExportTypedef = false
+
+   for (int i = 0; i < self->count; i++):
+      Line line = self->items[i]
+      if line.isBlank || line.count == 0:
+         continue
+
+      if line.tokens[0].type == TOK_KW_PREFIX:
+         if line.depth != 0:
+            fprintf(stderr, "Line %d: 'prefix' is only allowed at the root level.\n", line.srcLine)
+            exit(1)
+         if line.count != 2 || line.tokens[1].type != TOK_WORD:
+            fprintf(stderr, "Line %d: Expected 'prefix <name>'.\n", line.srcLine)
+            exit(1)
+         Token pTok = line.tokens[1]
+         char* parsedPrefix = makePlainCString(pTok.start, pTok.length)
+         if info->modPrefix != null && strcmp(info->modPrefix, parsedPrefix) != 0:
+            fprintf(stderr, "Line %d: Conflicting 'prefix' declaration '%s' (already '%s').\n", line.srcLine, parsedPrefix, info->modPrefix)
+            parsedPrefix.free()
+            exit(1)
+         if info->modPrefix == null:
+            info->modPrefix = parsedPrefix
+         else:
+            parsedPrefix.free()
+         continue
+
+      if line.depth == 0 && line.tokens[0].type == TOK_KW_EXPORT:
+         info->hasExports = true
+         (&line).extractExportedSymbolFromLine(info)
+         if line.count > 1 && isTypeKeywordToken(line.tokens[1]) && line.opensBlock:
+            inExportTypedef = true
+         continue
+
+      if inExportTypedef && line.depth == 0 && line.tokens[0].type == TOK_RBRACE:
+         for (int j = line.count - 1; j >= 1; j--):
+            if line.tokens[j].type == TOK_WORD:
+               Token tTok = line.tokens[j]
+               char* sym = makePlainCString(tTok.start, tTok.length)
+               (&info->exportedSymbols).addUniqueCopy(sym)
+               sym.free()
+               break
+         inExportTypedef = false
+
+   if info->hasExports && info->modPrefix == null:
+      fprintf(stderr, "Error: Module defines 'export' symbols without a top-level 'prefix <name>' declaration.\n")
+      exit(1)
+
+static void Line*.emitTokensRange(FILE* out, int startIdx, int endIdx, bool stripTrailingColon, ModuleInfo* info, bool applyPrefixing):
    bool wrapCondition = false
    bool suppressSpace = false
 
@@ -74,8 +228,33 @@ static void Line*.emitTokensRange(FILE* out, int startIdx, int endIdx, bool stri
          fputc(' ', out)
       suppressSpace = false
 
+      /// Resolve 'ns::Symbol' -> '<cPrefix>_Symbol'
+      if applyPrefixing && t + 2 < endIdx && tok.type == TOK_WORD && isDoubleColonToken(self->tokens[t + 1]) && self->tokens[t + 2].type == TOK_WORD:
+         const char* cPrefix = null
+         if info != null:
+            cPrefix = info.resolveNamespace(tok.start, tok.length)
+         Token symTok = self->tokens[t + 2]
+         if cPrefix == null:
+            if self->srcFile != null:
+               fprintf(stderr, "%s:%d: Unknown module namespace '%.*s'.\n", self->srcFile, self->srcLine, tok.length, tok.start)
+            else:
+               fprintf(stderr, "Line %d: Unknown module namespace '%.*s'.\n", self->srcLine, tok.length, tok.start)
+            if info != null:
+               info->hadError = true
+            fprintf(out, "%.*s::%.*s", tok.length, tok.start, symTok.length, symTok.start)
+         else:
+            printPrefixedIdent(out, cPrefix, symTok.start, symTok.length)
+         t += 2
+         continue
+
       if tok.type == TOK_KW_NULL:
          fprintf(out, "NULL")
+      else if applyPrefixing && info != null && info->modPrefix != null && tok.type == TOK_WORD:
+         bool isMemberAccess = (t > startIdx && (self->tokens[t - 1].type == TOK_DOT || isArrowToken(self->tokens[t - 1])))
+         if !isMemberAccess && info.hasExportedSymbol(tok.start, tok.length):
+            printPrefixedIdent(out, info->modPrefix, tok.start, tok.length)
+         else:
+            fprintf(out, "%.*s", tok.length, tok.start)
       else:
          fprintf(out, "%.*s", tok.length, tok.start)
 
@@ -87,12 +266,38 @@ static void Line*.emitTokensRange(FILE* out, int startIdx, int endIdx, bool stri
    if wrapCondition:
       fputc(')', out)
 
-static void Line*.emitExportHeaderAndInterface(FILE* outH, FILE* outE):
+static void Line*.emitExportHeaderAndInterface(FILE* outH, FILE* outE, ModuleInfo* info):
    int startIdx = 1
    if startIdx >= self->count:
       return
 
    Token first = self->tokens[startIdx]
+
+   /// Exported Arc-C Type or Enum ('export Type Foo' opaque or 'export Type Foo:' full)
+   if isArcTypeKeywordToken(first):
+      bool isEnum = sliceEquals(first.start, first.length, "Enum")
+      if startIdx + 1 >= self->count || self->tokens[startIdx + 1].type != TOK_WORD:
+         fprintf(stderr, "Line %d: Expected name after '%.*s'.\n", self->srcLine, first.length, first.start)
+         exit(1)
+
+      Token nameTok = self->tokens[startIdx + 1]
+      if outH != null:
+         if isEnum:
+            fprintf(outH, "typedef enum ")
+         else:
+            fprintf(outH, "typedef struct ")
+         printPrefixedIdent(outH, info->modPrefix, nameTok.start, nameTok.length)
+         if self->opensBlock:
+            fprintf(outH, " {\n")
+         else:
+            fprintf(outH, " ")
+            printPrefixedIdent(outH, info->modPrefix, nameTok.start, nameTok.length)
+            fprintf(outH, ";\n")
+
+      if outE != null:
+         self.emitTokensRange(outE, 0, self->count, false, info, false)
+         fprintf(outE, "\n")
+      return
 
    /// Exported function prototype / definition
    if self.isFunctionSignature():
@@ -101,31 +306,34 @@ static void Line*.emitExportHeaderAndInterface(FILE* outH, FILE* outE):
          endIdx -= 1
 
       if outH != null:
-         self.emitTokensRange(outH, startIdx, endIdx, false)
+         self.emitTokensRange(outH, startIdx, endIdx, false, info, true)
          fprintf(outH, ";\n")
 
       if outE != null:
-         fprintf(outE, "fn ")
-         self.emitTokensRange(outE, startIdx, endIdx, false)
+         self.emitTokensRange(outE, 0, endIdx, false, info, false)
          fprintf(outE, "\n")
       return
 
-   /// Exported type (single-line typedef/struct/enum)
+   /// Exported C-style typedef/struct/enum
    if isTypeKeywordToken(first):
       if outH != null:
-         self.emitTokensRange(outH, startIdx, self->count, true)
-         Token last = self->tokens[self->count - 1]
-         if !self->opensBlock && !isSemiToken(last):
-            fputc(';', outH)
-         fputc('\n', outH)
+         self.emitTokensRange(outH, startIdx, self->count, true, info, true)
+         if self->opensBlock:
+            if !self->explicitBrace:
+               fprintf(outH, " {")
+            fputc('\n', outH)
+         else:
+            Token last = self->tokens[self->count - 1]
+            if !isSemiToken(last):
+               fputc(';', outH)
+            fputc('\n', outH)
 
       if outE != null:
-         fprintf(outE, "type ")
-         self.emitTokensRange(outE, startIdx, self->count, true)
+         self.emitTokensRange(outE, 0, self->count, false, info, false)
          fprintf(outE, "\n")
       return
 
-   /// Exported global variable -> 'extern <type> <name>;' in .h
+   /// Exported global variable -> 'extern <type> <prefix>_<name>;' in .h
    int assignIdx = -1
    for (int i = startIdx; i < self->count; i++):
       if self->tokens[i].type == TOK_ASSIGN:
@@ -136,22 +344,33 @@ static void Line*.emitExportHeaderAndInterface(FILE* outH, FILE* outE):
    if assignIdx >= 0:
       declEnd = assignIdx
 
+   if declEnd <= startIdx:
+      return
+
    if outH != null:
       fprintf(outH, "extern ")
-      self.emitTokensRange(outH, startIdx, declEnd, false)
+      self.emitTokensRange(outH, startIdx, declEnd, false, info, true)
       Token lastDecl = self->tokens[declEnd - 1]
       if !isSemiToken(lastDecl):
          fputc(';', outH)
       fprintf(outH, "\n")
 
    if outE != null:
-      fprintf(outE, "var ")
-      self.emitTokensRange(outE, startIdx, declEnd, false)
+      self.emitTokensRange(outE, 0, declEnd, false, info, false)
       fprintf(outE, "\n")
 
-static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const char* headerIncludeName, bool emitLineDirectives):
+static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const char* headerIncludeName, StringList* importedHeaders, ModuleInfo* info, bool emitLineDirectives):
    if outH != null && headerIncludeName != null:
       fprintf(outC, "#include \"%s\"\n\n", headerIncludeName)
+      fprintf(outH, "#ifndef ARCC_%s_H\n#define ARCC_%s_H\n\n", info->modPrefix, info->modPrefix)
+      if importedHeaders != null:
+         for (int h = 0; h < importedHeaders->count; h++):
+            fprintf(outH, "#include %s\n", importedHeaders->items[h])
+         if importedHeaders->count > 0:
+            fputc('\n', outH)
+
+   if outE != null && info != null && info->modPrefix != null:
+      fprintf(outE, "prefix %s\n\n", info->modPrefix)
 
    int currentDepth = 0
    bool explicitBraceStack[128]
@@ -159,6 +378,8 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
       explicitBraceStack[s] = false
 
    bool inExportedTypeBlock = false
+   char* closingTypeName = null
+   bool closingNeedsSemi = false
    int pendingDocStart = -1
    int pendingDocEnd = -1
    int lastEmittedLine = -1
@@ -175,11 +396,31 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
                if inExportedTypeBlock && outH != null:
                   targetOut = outH
                printIndent(targetOut, currentDepth - 1)
-               fprintf(targetOut, "}\n")
+               if currentDepth == 1 && closingTypeName != null:
+                  fprintf(targetOut, "} %s;\n", closingTypeName)
+                  closingTypeName.free()
+                  closingTypeName = null
+                  closingNeedsSemi = false
+               else if currentDepth == 1 && closingNeedsSemi:
+                  fprintf(targetOut, "};\n")
+                  closingNeedsSemi = false
+               else:
+                  fprintf(targetOut, "}\n")
             currentDepth -= 1
-         if currentDepth == 0:
+         if currentDepth == 0 && inExportedTypeBlock:
+            if outH != null:
+               fputc('\n', outH)
+            if outE != null:
+               fputc('\n', outE)
             inExportedTypeBlock = false
+            continue
+         else if inExportedTypeBlock && outH != null:
+            fputc('\n', outH)
+            continue
          fputc('\n', outC)
+         continue
+
+      if line.count == 0:
          continue
 
       /// Close any indented blocks that ended before this line's depth
@@ -189,7 +430,16 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
             if inExportedTypeBlock && outH != null:
                targetOut = outH
             printIndent(targetOut, currentDepth - 1)
-            fprintf(targetOut, "}\n")
+            if currentDepth == 1 && closingTypeName != null:
+               fprintf(targetOut, "} %s;\n", closingTypeName)
+               closingTypeName.free()
+               closingTypeName = null
+               closingNeedsSemi = false
+            else if currentDepth == 1 && closingNeedsSemi:
+               fprintf(targetOut, "};\n")
+               closingNeedsSemi = false
+            else:
+               fprintf(targetOut, "}\n")
          currentDepth -= 1
 
       if currentDepth == 0 && inExportedTypeBlock && line.tokens[0].type != TOK_RBRACE:
@@ -201,11 +451,20 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
             pendingDocStart = i
          pendingDocEnd = i
 
-      /// Handle 'import' lines at root level (emitted as #include in .c)
+      /// Consume 'prefix' at root level (already extracted by collectModuleInfo)
+      if line.tokens[0].type == TOK_KW_PREFIX:
+         pendingDocStart = -1
+         pendingDocEnd = -1
+         continue
+
+      /// Handle 'import' lines at root level (forwarded to .e and emitted as #include in .c)
       if line.tokens[0].type == TOK_KW_IMPORT:
          if line.depth != 0:
             fprintf(stderr, "Line %d: 'import' is only allowed at the root level.\n", line.srcLine)
             exit(1)
+         if outE != null:
+            (&line).emitTokensRange(outE, 0, line.count, false, info, false)
+            fprintf(outE, "\n")
          pendingDocStart = -1
          pendingDocEnd = -1
          continue
@@ -216,26 +475,43 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
             for (int d = pendingDocStart; d <= pendingDocEnd; d++):
                Line docLine = self->items[d]
                if !docLine.isBlank:
-                  (&docLine).emitTokensRange(outH, 0, docLine.count, false)
+                  (&docLine).emitTokensRange(outH, 0, docLine.count, false, info, false)
                   fputc('\n', outH)
          pendingDocStart = -1
          pendingDocEnd = -1
 
-         (&line).emitExportHeaderAndInterface(outH, outE)
+         (&line).emitExportHeaderAndInterface(outH, outE, info)
+
+         if line.count > 1 && isArcTypeKeywordToken(line.tokens[1]):
+            if line.opensBlock && line.count > 2 && line.tokens[2].type == TOK_WORD:
+               Token nameTok = line.tokens[2]
+               closingTypeName = makePrefixedCString(info->modPrefix, nameTok.start, nameTok.length)
+               closingNeedsSemi = true
+               inExportedTypeBlock = true
+               currentDepth = 1
+               explicitBraceStack[1] = false
+            continue
 
          if line.count > 1 && isTypeKeywordToken(line.tokens[1]):
             if line.opensBlock:
                inExportedTypeBlock = true
+               currentDepth = 1
+               explicitBraceStack[1] = line.explicitBrace
             if outH != null:
                continue
       else if line.depth == 0 && line.tokens[0].type != TOK_DOC_COMMENT:
          pendingDocStart = -1
          pendingDocEnd = -1
 
-      /// Route closing '}' of a multi-line exported typedef/struct to .h
+      /// Route indented fields and closing '}' of an exported type block to .h and .e
       if inExportedTypeBlock && outH != null:
+         if outE != null && (line.depth > 0 || line.tokens[0].type == TOK_RBRACE):
+            printIndent(outE, line.depth)
+            (&line).emitTokensRange(outE, 0, line.count, false, info, false)
+            fprintf(outE, "\n")
+
          printIndent(outH, line.depth)
-         (&line).emitTokensRange(outH, 0, line.count, true)
+         (&line).emitTokensRange(outH, 0, line.count, true, info, true)
          if line.opensBlock:
             if !line.explicitBrace:
                fprintf(outH, " {")
@@ -253,7 +529,44 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
             inExportedTypeBlock = false
          continue
 
-      /// Emit #line directive when compiling directly to an executable
+      /// Handle non-exported root-level 'Type Foo' / 'Type Foo:' / 'Enum Foo:'
+      if line.depth == 0 && !isRootExport && isArcTypeKeywordToken(line.tokens[0]):
+         if line.count < 2 || line.tokens[1].type != TOK_WORD:
+            fprintf(stderr, "Line %d: Expected name after '%.*s'.\n", line.srcLine, line.tokens[0].length, line.tokens[0].start)
+            exit(1)
+         bool isEnum = sliceEquals(line.tokens[0].start, line.tokens[0].length, "Enum")
+         Token nameTok = line.tokens[1]
+         bool alreadyExportedOpaque = (info != null && info.hasExportedSymbol(nameTok.start, nameTok.length))
+
+         printIndent(outC, 0)
+         if !line.opensBlock:
+            if isEnum:
+               fprintf(outC, "typedef enum %.*s %.*s;\n", nameTok.length, nameTok.start, nameTok.length, nameTok.start)
+            else:
+               fprintf(outC, "typedef struct %.*s %.*s;\n", nameTok.length, nameTok.start, nameTok.length, nameTok.start)
+            continue
+
+         if alreadyExportedOpaque && info->modPrefix != null:
+            char* prefixedName = makePrefixedCString(info->modPrefix, nameTok.start, nameTok.length)
+            if isEnum:
+               fprintf(outC, "enum %s {\n", prefixedName)
+            else:
+               fprintf(outC, "struct %s {\n", prefixedName)
+            prefixedName.free()
+            closingNeedsSemi = true
+         else:
+            if isEnum:
+               fprintf(outC, "typedef enum %.*s {\n", nameTok.length, nameTok.start)
+            else:
+               fprintf(outC, "typedef struct %.*s {\n", nameTok.length, nameTok.start)
+            closingTypeName = makePlainCString(nameTok.start, nameTok.length)
+            closingNeedsSemi = true
+
+         currentDepth = 1
+         explicitBraceStack[1] = false
+         continue
+
+      /// Emit #line directive when compiling directly to an executable or --check
       if emitLineDirectives && line.srcFile != null && line.srcFile[0] != '\0':
          bool fileChanged = (lastEmittedFile == null || strcmp(line.srcFile, lastEmittedFile) != 0)
          if fileChanged || line.srcLine != lastEmittedLine:
@@ -282,7 +595,7 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
       if autoStatic:
          fprintf(outC, "static ")
 
-      (&line).emitTokensRange(outC, emitStartIdx, line.count, true)
+      (&line).emitTokensRange(outC, emitStartIdx, line.count, true, info, true)
 
       if line.opensBlock:
          if !line.explicitBrace:
@@ -301,9 +614,30 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
    /// Close any remaining blocks at EOF
    while currentDepth > 0:
       if !explicitBraceStack[currentDepth]:
-         printIndent(outC, currentDepth - 1)
-         fprintf(outC, "}\n")
+         FILE* targetOut = outC
+         if inExportedTypeBlock && outH != null:
+            targetOut = outH
+         printIndent(targetOut, currentDepth - 1)
+         if currentDepth == 1 && closingTypeName != null:
+            fprintf(targetOut, "} %s;\n", closingTypeName)
+            closingTypeName.free()
+            closingTypeName = null
+            closingNeedsSemi = false
+         else if currentDepth == 1 && closingNeedsSemi:
+            fprintf(targetOut, "};\n")
+            closingNeedsSemi = false
+         else:
+            fprintf(targetOut, "}\n")
       currentDepth -= 1
 
+   if closingTypeName != null:
+      closingTypeName.free()
+
+   if outH != null && headerIncludeName != null:
+      fprintf(outH, "\n#endif\n")
+
 void LineList*.emitC(FILE* out):
-   emitModule(self, out, null, null, null, false)
+   ModuleInfo info = makeModuleInfo()
+   collectModuleInfo(self, &info)
+   emitModule(self, out, null, null, null, null, &info, false)
+   (&info).freeModuleInfo()

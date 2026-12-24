@@ -5,6 +5,9 @@
 static bool isArrowToken(Token tok):
    return tok.type == TOK_SYMBOL && tok.length == 2 && tok.start[0] == '-' && tok.start[1] == '>'
 
+static bool isDoubleColonToken(Token tok):
+   return tok.type == TOK_SYMBOL && tok.length == 2 && tok.start[0] == ':' && tok.start[1] == ':'
+
 static bool isSemiToken(Token tok):
    return tok.type == TOK_SYMBOL && tok.length == 1 && tok.start[0] == ';'
 
@@ -18,14 +21,17 @@ static bool isControlWord(Token tok):
    if sliceEquals(tok.start, tok.length, "for"): return true
    return false
 
+static int Line*.ufcsCalleeTokenCount(int dotIndex):
+   if self->tokens[dotIndex].type != TOK_DOT:
+      return 0
+   if dotIndex + 2 < self->count && self->tokens[dotIndex + 1].type == TOK_WORD && self->tokens[dotIndex + 2].type == TOK_LPAREN:
+      return 1
+   if dotIndex + 4 < self->count && self->tokens[dotIndex + 1].type == TOK_WORD && isDoubleColonToken(self->tokens[dotIndex + 2]) && self->tokens[dotIndex + 3].type == TOK_WORD && self->tokens[dotIndex + 4].type == TOK_LPAREN:
+      return 3
+   return 0
+
 static bool Line*.isUFCSCallSite(int index):
-   if index + 2 >= self->count:
-      return false
-   if self->tokens[index].type != TOK_DOT:
-      return false
-   if self->tokens[index + 1].type != TOK_WORD:
-      return false
-   return self->tokens[index + 2].type == TOK_LPAREN
+   return (self.ufcsCalleeTokenCount(index) > 0)
 
 static bool Line*.hasArgsAfterOpenParen(int openParenIndex):
    if openParenIndex + 1 >= self->count:
@@ -59,6 +65,9 @@ static int Line*.findMatchingOpenBracket(int closeIndex):
    return -1
 
 static bool Line*.tryRewriteUFCSDecl(int dotIndex, Line* out, bool* nextArgNeedsSpace):
+   if self.ufcsCalleeTokenCount(dotIndex) != 1:
+      return false
+
    int openParenIndex = dotIndex + 2
    int closeParenIndex = self.findMatchingCloseParen(openParenIndex)
    if closeParenIndex < 0:
@@ -136,6 +145,9 @@ static int Line*.findCallTargetStart():
       Token tok = self->tokens[pos]
       TokenType type = tok.type
 
+      if isControlWord(tok):
+         break
+
       if type == TOK_RPAREN || type == TOK_RBRACKET:
          int openIndex = self.findMatchingOpenBracket(pos)
          if openIndex < 0:
@@ -145,7 +157,7 @@ static int Line*.findCallTargetStart():
          pos = openIndex - 1
          continue
 
-      if type == TOK_WORD || type == TOK_LITERAL || type == TOK_DOT || isArrowToken(tok):
+      if type == TOK_WORD || type == TOK_LITERAL || type == TOK_DOT || isArrowToken(tok) || isDoubleColonToken(tok):
          pos -= 1
          continue
 
@@ -177,12 +189,18 @@ static void Line*.emitUFCSCall(Line* srcLine, int dotIndex, int targetStart, boo
    targetSlice[0].spaceBefore = false
    self->count = targetStart
 
-   Token fnNameToken = srcLine->tokens[dotIndex + 1]
-   Token openParenToken = srcLine->tokens[dotIndex + 2]
+   int calleeLen = srcLine.ufcsCalleeTokenCount(dotIndex)
+   int openParenIndex = dotIndex + 1 + calleeLen
 
-   fnNameToken.spaceBefore = outerSpaceBefore
-   self.addToken(fnNameToken)
+   for (int c = 0; c < calleeLen; c++):
+      Token calleeTok = srcLine->tokens[dotIndex + 1 + c]
+      if c == 0:
+         calleeTok.spaceBefore = outerSpaceBefore
+      else:
+         calleeTok.spaceBefore = false
+      self.addToken(calleeTok)
 
+   Token openParenToken = srcLine->tokens[openParenIndex]
    openParenToken.spaceBefore = false
    self.addToken(openParenToken)
 
@@ -191,7 +209,7 @@ static void Line*.emitUFCSCall(Line* srcLine, int dotIndex, int targetStart, boo
 
    targetSlice.free()
 
-   if srcLine.hasArgsAfterOpenParen(dotIndex + 2):
+   if srcLine.hasArgsAfterOpenParen(openParenIndex):
       self.addToken(makeSyntheticToken(TOK_COMMA, ",", false))
       *nextArgNeedsSpace = true
 
@@ -219,8 +237,9 @@ static void Line*.transformUFCS():
 
          int targetStart = (&out).findCallTargetStart()
          if targetStart < out.count:
+            int calleeLen = self.ufcsCalleeTokenCount(i)
             (&out).emitUFCSCall(self, i, targetStart, &nextArgNeedsSpace)
-            i += 2
+            i += 1 + calleeLen
             continue
 
       (&out).addToken(tok)

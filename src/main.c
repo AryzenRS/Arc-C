@@ -86,6 +86,15 @@ typedef struct {
    StringList ccFlags;
 } BuildGraph;
 
+typedef struct {
+   char* modPrefix;
+   bool hasExports;
+   StringList exportedSymbols;
+   StringList importedNamespaces;
+   StringList importedCPrefixes;
+   bool hadError;
+} ModuleInfo;
+
 static char* loadInFile(const char* fileAddress);
 static char* loadWithBrings(const char* entryFile);
 static LineList tokenize(const char* bufferStart);
@@ -200,6 +209,35 @@ static void freeAllStrings(StringList* self) {
    self->items = NULL;
    self->count = 0;
    self->capacity = 0;
+}
+
+static ModuleInfo makeModuleInfo() {
+   ModuleInfo info;
+   info.modPrefix = NULL;
+   info.hasExports = false;
+   info.exportedSymbols = makeStringList();
+   info.importedNamespaces = makeStringList();
+   info.importedCPrefixes = makeStringList();
+   info.hadError = false;
+   return info;
+}
+
+static void addImportNamespace(ModuleInfo* self, const char* ns, const char* cPrefix) {
+   if (containsStr((&self->importedNamespaces), ns)) {
+      return;
+   }
+   addUniqueCopy((&self->importedNamespaces), ns);
+   addUniqueCopy((&self->importedCPrefixes), cPrefix);
+}
+
+static void freeModuleInfo(ModuleInfo* self) {
+   if (self->modPrefix != NULL) {
+      free(self->modPrefix);
+      self->modPrefix = NULL;
+   }
+   freeAllStrings((&self->exportedSymbols));
+   freeAllStrings((&self->importedNamespaces));
+   freeAllStrings((&self->importedCPrefixes));
 }
 
 static void addToken(Line* self, Token tok) {
@@ -958,6 +996,10 @@ static bool isArrowToken(Token tok) {
    return tok.type == TOK_SYMBOL && tok.length == 2 && tok.start[0] == '-' && tok.start[1] == '>';
 }
 
+static bool isDoubleColonToken(Token tok) {
+   return tok.type == TOK_SYMBOL && tok.length == 2 && tok.start[0] == ':' && tok.start[1] == ':';
+}
+
 static bool isSemiToken(Token tok) {
    return tok.type == TOK_SYMBOL && tok.length == 1 && tok.start[0] == ';';
 }
@@ -981,17 +1023,21 @@ static bool isControlWord(Token tok) {
    return false;
 }
 
+static int ufcsCalleeTokenCount(Line* self, int dotIndex) {
+   if (self->tokens[dotIndex].type != TOK_DOT) {
+      return 0;
+   }
+   if (dotIndex + 2 < self->count && self->tokens[dotIndex + 1].type == TOK_WORD && self->tokens[dotIndex + 2].type == TOK_LPAREN) {
+      return 1;
+   }
+   if (dotIndex + 4 < self->count && self->tokens[dotIndex + 1].type == TOK_WORD && isDoubleColonToken(self->tokens[dotIndex + 2]) && self->tokens[dotIndex + 3].type == TOK_WORD && self->tokens[dotIndex + 4].type == TOK_LPAREN) {
+      return 3;
+   }
+   return 0;
+}
+
 static bool isUFCSCallSite(Line* self, int index) {
-   if (index + 2 >= self->count) {
-      return false;
-   }
-   if (self->tokens[index].type != TOK_DOT) {
-      return false;
-   }
-   if (self->tokens[index + 1].type != TOK_WORD) {
-      return false;
-   }
-   return self->tokens[index + 2].type == TOK_LPAREN;
+   return (ufcsCalleeTokenCount(self, index) > 0);
 }
 
 static bool hasArgsAfterOpenParen(Line* self, int openParenIndex) {
@@ -1038,6 +1084,10 @@ static int findMatchingOpenBracket(Line* self, int closeIndex) {
 }
 
 static bool tryRewriteUFCSDecl(Line* self, int dotIndex, Line* out, bool* nextArgNeedsSpace) {
+   if (ufcsCalleeTokenCount(self, dotIndex) != 1) {
+      return false;
+   }
+
    int openParenIndex = dotIndex + 2;
    int closeParenIndex = findMatchingCloseParen(self, openParenIndex);
    if (closeParenIndex < 0) {
@@ -1130,6 +1180,10 @@ static int findCallTargetStart(Line* self) {
       Token tok = self->tokens[pos];
       TokenType type = tok.type;
 
+      if (isControlWord(tok)) {
+         break;
+      }
+
       if (type == TOK_RPAREN || type == TOK_RBRACKET) {
          int openIndex = findMatchingOpenBracket(self, pos);
          if (openIndex < 0) {
@@ -1142,7 +1196,7 @@ static int findCallTargetStart(Line* self) {
          continue;
       }
 
-      if (type == TOK_WORD || type == TOK_LITERAL || type == TOK_DOT || isArrowToken(tok)) {
+      if (type == TOK_WORD || type == TOK_LITERAL || type == TOK_DOT || isArrowToken(tok) || isDoubleColonToken(tok)) {
          pos -= 1;
          continue;
       }
@@ -1181,12 +1235,21 @@ static void emitUFCSCall(Line* self, Line* srcLine, int dotIndex, int targetStar
    targetSlice[0].spaceBefore = false;
    self->count = targetStart;
 
-   Token fnNameToken = srcLine->tokens[dotIndex + 1];
-   Token openParenToken = srcLine->tokens[dotIndex + 2];
+   int calleeLen = ufcsCalleeTokenCount(srcLine, dotIndex);
+   int openParenIndex = dotIndex + 1 + calleeLen;
 
-   fnNameToken.spaceBefore = outerSpaceBefore;
-   addToken(self, fnNameToken);
+   for (int c = 0; c < calleeLen; c++) {
+      Token calleeTok = srcLine->tokens[dotIndex + 1 + c];
+      if (c == 0) {
+         calleeTok.spaceBefore = outerSpaceBefore;
+      }
+      else {
+         calleeTok.spaceBefore = false;
+      }
+      addToken(self, calleeTok);
+   }
 
+   Token openParenToken = srcLine->tokens[openParenIndex];
    openParenToken.spaceBefore = false;
    addToken(self, openParenToken);
 
@@ -1196,7 +1259,7 @@ static void emitUFCSCall(Line* self, Line* srcLine, int dotIndex, int targetStar
 
    free(targetSlice);
 
-   if (hasArgsAfterOpenParen(srcLine, dotIndex + 2)) {
+   if (hasArgsAfterOpenParen(srcLine, openParenIndex)) {
       addToken(self, makeSyntheticToken(TOK_COMMA, ",", false));
       *nextArgNeedsSpace = true;
    }
@@ -1229,8 +1292,9 @@ static void transformUFCS(Line* self) {
 
          int targetStart = findCallTargetStart((&out));
          if (targetStart < out.count) {
+            int calleeLen = ufcsCalleeTokenCount(self, i);
             emitUFCSCall((&out), self, i, targetStart, &nextArgNeedsSpace);
-            i += 2;
+            i += 1 + calleeLen;
             continue;
          }
       }
@@ -1297,6 +1361,19 @@ static bool isTypeKeywordToken(Token tok) {
    return false;
 }
 
+static bool isArcTypeKeywordToken(Token tok) {
+   if (tok.type != TOK_WORD) {
+      return false;
+   }
+   if (sliceEquals(tok.start, tok.length, "Type")) {
+      return true;
+   }
+   if (sliceEquals(tok.start, tok.length, "Enum")) {
+      return true;
+   }
+   return false;
+}
+
 static bool isStorageSpecifierToken(Token tok) {
    if (tok.type != TOK_WORD) {
       return false;
@@ -1340,7 +1417,201 @@ static bool isMainFunction(Line* self) {
    return false;
 }
 
-static void emitTokensRange(Line* self, FILE* out, int startIdx, int endIdx, bool stripTrailingColon) {
+static const char* resolveNamespace(ModuleInfo* self, const char* nsStart, int nsLen) {
+   if (self->modPrefix != NULL && sliceEquals(nsStart, nsLen, self->modPrefix)) {
+      return self->modPrefix;
+   }
+   for (int i = 0; i < self->importedNamespaces.count; i++) {
+      if (sliceEquals(nsStart, nsLen, self->importedNamespaces.items[i])) {
+         return self->importedCPrefixes.items[i];
+      }
+   }
+   return NULL;
+}
+
+static bool hasExportedSymbol(ModuleInfo* self, const char* symStart, int symLen) {
+   for (int i = 0; i < self->exportedSymbols.count; i++) {
+      if (sliceEquals(symStart, symLen, self->exportedSymbols.items[i])) {
+         return true;
+      }
+   }
+   return false;
+}
+
+static void printPrefixedIdent(FILE* out, const char* prefix, const char* nameStart, int nameLen) {
+   int pLen = (int)strlen(prefix);
+   if (pLen > 0 && prefix[pLen - 1] == '_') {
+      fprintf(out, "%s%.*s", prefix, nameLen, nameStart);
+   }
+   else {
+      fprintf(out, "%s_%.*s", prefix, nameLen, nameStart);
+   }
+}
+
+static char* makePrefixedCString(const char* prefix, const char* nameStart, int nameLen) {
+   int pLen = (int)strlen(prefix);
+   bool hasUnderscore = (pLen > 0 && prefix[pLen - 1] == '_');
+   int extra = 1;
+   if (hasUnderscore) {
+      extra = 0;
+   }
+   char* out = malloc((size_t)(pLen + extra + nameLen + 1));
+   if (out == NULL) {
+      fprintf(stderr, "Out of memory building prefixed symbol.\n");
+      exit(1);
+   }
+   memcpy(out, prefix, (size_t)pLen);
+   if (!hasUnderscore) {
+      out[pLen] = '_';
+   }
+   memcpy(out + pLen + extra, nameStart, (size_t)nameLen);
+   out[pLen + extra + nameLen] = '\0';
+   return out;
+}
+
+static char* makePlainCString(const char* start, int len) {
+   char* out = malloc((size_t)(len + 1));
+   if (out == NULL) {
+      fprintf(stderr, "Out of memory copying token.\n");
+      exit(1);
+   }
+   memcpy(out, start, (size_t)len);
+   out[len] = '\0';
+   return out;
+}
+
+static void extractExportedSymbolFromLine(Line* self, ModuleInfo* info) {
+   int startIdx = 1;
+   if (startIdx >= self->count) {
+      return;
+   }
+
+   Token first = self->tokens[startIdx];
+
+   /// export Type Foo / export Type Foo: / export Enum Foo:
+   if (isArcTypeKeywordToken(first)) {
+      if (startIdx + 1 < self->count && self->tokens[startIdx + 1].type == TOK_WORD) {
+         Token nameTok = self->tokens[startIdx + 1];
+         char* sym = makePlainCString(nameTok.start, nameTok.length);
+         addUniqueCopy((&info->exportedSymbols), sym);
+         free(sym);
+      }
+      return;
+   }
+
+   /// export <ret> fnName(...)
+   if (isFunctionSignature(self)) {
+      for (int i = startIdx; i < self->count; i++) {
+         if (self->tokens[i].type == TOK_LPAREN && i > startIdx && self->tokens[i - 1].type == TOK_WORD) {
+            Token fnTok = self->tokens[i - 1];
+            char* sym = makePlainCString(fnTok.start, fnTok.length);
+            addUniqueCopy((&info->exportedSymbols), sym);
+            free(sym);
+            return;
+         }
+      }
+      return;
+   }
+
+   /// export typedef ... Name (single-line)
+   if (isTypeKeywordToken(first)) {
+      if (!self->opensBlock) {
+         for (int i = self->count - 1; i >= startIdx; i--) {
+            if (self->tokens[i].type == TOK_WORD) {
+               Token typeTok = self->tokens[i];
+               char* sym = makePlainCString(typeTok.start, typeTok.length);
+               addUniqueCopy((&info->exportedSymbols), sym);
+               free(sym);
+               return;
+            }
+         }
+      }
+      return;
+   }
+
+   /// export <type> varName [= ...]
+   int limit = self->count;
+   for (int i = startIdx; i < self->count; i++) {
+      if (self->tokens[i].type == TOK_ASSIGN) {
+         limit = i;
+         break;
+      }
+   }
+   for (int i = limit - 1; i >= startIdx; i--) {
+      if (self->tokens[i].type == TOK_WORD) {
+         Token varTok = self->tokens[i];
+         char* sym = makePlainCString(varTok.start, varTok.length);
+         addUniqueCopy((&info->exportedSymbols), sym);
+         free(sym);
+         return;
+      }
+   }
+}
+
+static void collectModuleInfo(LineList* self, ModuleInfo* info) {
+   bool inExportTypedef = false;
+
+   for (int i = 0; i < self->count; i++) {
+      Line line = self->items[i];
+      if (line.isBlank || line.count == 0) {
+         continue;
+      }
+
+      if (line.tokens[0].type == TOK_KW_PREFIX) {
+         if (line.depth != 0) {
+            fprintf(stderr, "Line %d: 'prefix' is only allowed at the root level.\n", line.srcLine);
+            exit(1);
+         }
+         if (line.count != 2 || line.tokens[1].type != TOK_WORD) {
+            fprintf(stderr, "Line %d: Expected 'prefix <name>'.\n", line.srcLine);
+            exit(1);
+         }
+         Token pTok = line.tokens[1];
+         char* parsedPrefix = makePlainCString(pTok.start, pTok.length);
+         if (info->modPrefix != NULL && strcmp(info->modPrefix, parsedPrefix) != 0) {
+            fprintf(stderr, "Line %d: Conflicting 'prefix' declaration '%s' (already '%s').\n", line.srcLine, parsedPrefix, info->modPrefix);
+            free(parsedPrefix);
+            exit(1);
+         }
+         if (info->modPrefix == NULL) {
+            info->modPrefix = parsedPrefix;
+         }
+         else {
+            free(parsedPrefix);
+         }
+         continue;
+      }
+
+      if (line.depth == 0 && line.tokens[0].type == TOK_KW_EXPORT) {
+         info->hasExports = true;
+         extractExportedSymbolFromLine((&line), info);
+         if (line.count > 1 && isTypeKeywordToken(line.tokens[1]) && line.opensBlock) {
+            inExportTypedef = true;
+         }
+         continue;
+      }
+
+      if (inExportTypedef && line.depth == 0 && line.tokens[0].type == TOK_RBRACE) {
+         for (int j = line.count - 1; j >= 1; j--) {
+            if (line.tokens[j].type == TOK_WORD) {
+               Token tTok = line.tokens[j];
+               char* sym = makePlainCString(tTok.start, tTok.length);
+               addUniqueCopy((&info->exportedSymbols), sym);
+               free(sym);
+               break;
+            }
+         }
+         inExportTypedef = false;
+      }
+   }
+
+   if (info->hasExports && info->modPrefix == NULL) {
+      fprintf(stderr, "Error: Module defines 'export' symbols without a top-level 'prefix <name>' declaration.\n");
+      exit(1);
+   }
+}
+
+static void emitTokensRange(Line* self, FILE* out, int startIdx, int endIdx, bool stripTrailingColon, ModuleInfo* info, bool applyPrefixing) {
    bool wrapCondition = false;
    bool suppressSpace = false;
 
@@ -1360,8 +1631,43 @@ static void emitTokensRange(Line* self, FILE* out, int startIdx, int endIdx, boo
       }
       suppressSpace = false;
 
+      /// Resolve 'ns::Symbol' -> '<cPrefix>_Symbol'
+      if (applyPrefixing && t + 2 < endIdx && tok.type == TOK_WORD && isDoubleColonToken(self->tokens[t + 1]) && self->tokens[t + 2].type == TOK_WORD) {
+         const char* cPrefix = NULL;
+         if (info != NULL) {
+            cPrefix = resolveNamespace(info, tok.start, tok.length);
+         }
+         Token symTok = self->tokens[t + 2];
+         if (cPrefix == NULL) {
+            if (self->srcFile != NULL) {
+               fprintf(stderr, "%s:%d: Unknown module namespace '%.*s'.\n", self->srcFile, self->srcLine, tok.length, tok.start);
+            }
+            else {
+               fprintf(stderr, "Line %d: Unknown module namespace '%.*s'.\n", self->srcLine, tok.length, tok.start);
+            }
+            if (info != NULL) {
+               info->hadError = true;
+            }
+            fprintf(out, "%.*s::%.*s", tok.length, tok.start, symTok.length, symTok.start);
+         }
+         else {
+            printPrefixedIdent(out, cPrefix, symTok.start, symTok.length);
+         }
+         t += 2;
+         continue;
+      }
+
       if (tok.type == TOK_KW_NULL) {
          fprintf(out, "NULL");
+      }
+      else if (applyPrefixing && info != NULL && info->modPrefix != NULL && tok.type == TOK_WORD) {
+         bool isMemberAccess = (t > startIdx && (self->tokens[t - 1].type == TOK_DOT || isArrowToken(self->tokens[t - 1])));
+         if (!isMemberAccess && hasExportedSymbol(info, tok.start, tok.length)) {
+            printPrefixedIdent(out, info->modPrefix, tok.start, tok.length);
+         }
+         else {
+            fprintf(out, "%.*s", tok.length, tok.start);
+         }
       }
       else {
          fprintf(out, "%.*s", tok.length, tok.start);
@@ -1379,13 +1685,47 @@ static void emitTokensRange(Line* self, FILE* out, int startIdx, int endIdx, boo
    }
 }
 
-static void emitExportHeaderAndInterface(Line* self, FILE* outH, FILE* outE) {
+static void emitExportHeaderAndInterface(Line* self, FILE* outH, FILE* outE, ModuleInfo* info) {
    int startIdx = 1;
    if (startIdx >= self->count) {
       return;
    }
 
    Token first = self->tokens[startIdx];
+
+   /// Exported Arc-C Type or Enum ('export Type Foo' opaque or 'export Type Foo:' full)
+   if (isArcTypeKeywordToken(first)) {
+      bool isEnum = sliceEquals(first.start, first.length, "Enum");
+      if (startIdx + 1 >= self->count || self->tokens[startIdx + 1].type != TOK_WORD) {
+         fprintf(stderr, "Line %d: Expected name after '%.*s'.\n", self->srcLine, first.length, first.start);
+         exit(1);
+      }
+
+      Token nameTok = self->tokens[startIdx + 1];
+      if (outH != NULL) {
+         if (isEnum) {
+            fprintf(outH, "typedef enum ");
+         }
+         else {
+            fprintf(outH, "typedef struct ");
+         }
+         printPrefixedIdent(outH, info->modPrefix, nameTok.start, nameTok.length);
+         if (self->opensBlock) {
+            fprintf(outH, " {\n");
+         }
+         else {
+            fprintf(outH, " ");
+            printPrefixedIdent(outH, info->modPrefix, nameTok.start, nameTok.length);
+            fprintf(outH, ";\n");
+         }
+      }
+
+      if (outE != NULL) {
+         emitTokensRange(self, outE, 0, self->count, false, info, false);
+         fprintf(outE, "\n");
+      }
+      return;
+   }
 
    /// Exported function prototype / definition
    if (isFunctionSignature(self)) {
@@ -1395,38 +1735,44 @@ static void emitExportHeaderAndInterface(Line* self, FILE* outH, FILE* outE) {
       }
 
       if (outH != NULL) {
-         emitTokensRange(self, outH, startIdx, endIdx, false);
+         emitTokensRange(self, outH, startIdx, endIdx, false, info, true);
          fprintf(outH, ";\n");
       }
 
       if (outE != NULL) {
-         fprintf(outE, "fn ");
-         emitTokensRange(self, outE, startIdx, endIdx, false);
+         emitTokensRange(self, outE, 0, endIdx, false, info, false);
          fprintf(outE, "\n");
       }
       return;
    }
 
-   /// Exported type (single-line typedef/struct/enum)
+   /// Exported C-style typedef/struct/enum
    if (isTypeKeywordToken(first)) {
       if (outH != NULL) {
-         emitTokensRange(self, outH, startIdx, self->count, true);
-         Token last = self->tokens[self->count - 1];
-         if (!self->opensBlock && !isSemiToken(last)) {
-            fputc(';', outH);
+         emitTokensRange(self, outH, startIdx, self->count, true, info, true);
+         if (self->opensBlock) {
+            if (!self->explicitBrace) {
+               fprintf(outH, " {");
+            }
+            fputc('\n', outH);
          }
-         fputc('\n', outH);
+         else {
+            Token last = self->tokens[self->count - 1];
+            if (!isSemiToken(last)) {
+               fputc(';', outH);
+            }
+            fputc('\n', outH);
+         }
       }
 
       if (outE != NULL) {
-         fprintf(outE, "type ");
-         emitTokensRange(self, outE, startIdx, self->count, true);
+         emitTokensRange(self, outE, 0, self->count, false, info, false);
          fprintf(outE, "\n");
       }
       return;
    }
 
-   /// Exported global variable -> 'extern <type> <name>;' in .h
+   /// Exported global variable -> 'extern <type> <prefix>_<name>;' in .h
    int assignIdx = -1;
    for (int i = startIdx; i < self->count; i++) {
       if (self->tokens[i].type == TOK_ASSIGN) {
@@ -1440,9 +1786,13 @@ static void emitExportHeaderAndInterface(Line* self, FILE* outH, FILE* outE) {
       declEnd = assignIdx;
    }
 
+   if (declEnd <= startIdx) {
+      return;
+   }
+
    if (outH != NULL) {
       fprintf(outH, "extern ");
-      emitTokensRange(self, outH, startIdx, declEnd, false);
+      emitTokensRange(self, outH, startIdx, declEnd, false, info, true);
       Token lastDecl = self->tokens[declEnd - 1];
       if (!isSemiToken(lastDecl)) {
          fputc(';', outH);
@@ -1451,15 +1801,27 @@ static void emitExportHeaderAndInterface(Line* self, FILE* outH, FILE* outE) {
    }
 
    if (outE != NULL) {
-      fprintf(outE, "var ");
-      emitTokensRange(self, outE, startIdx, declEnd, false);
+      emitTokensRange(self, outE, 0, declEnd, false, info, false);
       fprintf(outE, "\n");
    }
 }
 
-static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const char* headerIncludeName, bool emitLineDirectives) {
+static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const char* headerIncludeName, StringList* importedHeaders, ModuleInfo* info, bool emitLineDirectives) {
    if (outH != NULL && headerIncludeName != NULL) {
       fprintf(outC, "#include \"%s\"\n\n", headerIncludeName);
+      fprintf(outH, "#ifndef ARCC_%s_H\n#define ARCC_%s_H\n\n", info->modPrefix, info->modPrefix);
+      if (importedHeaders != NULL) {
+         for (int h = 0; h < importedHeaders->count; h++) {
+            fprintf(outH, "#include %s\n", importedHeaders->items[h]);
+         }
+         if (importedHeaders->count > 0) {
+            fputc('\n', outH);
+         }
+      }
+   }
+
+   if (outE != NULL && info != NULL && info->modPrefix != NULL) {
+      fprintf(outE, "prefix %s\n\n", info->modPrefix);
    }
 
    int currentDepth = 0;
@@ -1469,6 +1831,8 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
    }
 
    bool inExportedTypeBlock = false;
+   char* closingTypeName = NULL;
+   bool closingNeedsSemi = false;
    int pendingDocStart = -1;
    int pendingDocEnd = -1;
    int lastEmittedLine = -1;
@@ -1486,14 +1850,41 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
                   targetOut = outH;
                }
                printIndent(targetOut, currentDepth - 1);
-               fprintf(targetOut, "}\n");
+               if (currentDepth == 1 && closingTypeName != NULL) {
+                  fprintf(targetOut, "} %s;\n", closingTypeName);
+                  free(closingTypeName);
+                  closingTypeName = NULL;
+                  closingNeedsSemi = false;
+               }
+               else if (currentDepth == 1 && closingNeedsSemi) {
+                  fprintf(targetOut, "};\n");
+                  closingNeedsSemi = false;
+               }
+               else {
+                  fprintf(targetOut, "}\n");
+               }
             }
             currentDepth -= 1;
          }
-         if (currentDepth == 0) {
+         if (currentDepth == 0 && inExportedTypeBlock) {
+            if (outH != NULL) {
+               fputc('\n', outH);
+            }
+            if (outE != NULL) {
+               fputc('\n', outE);
+            }
             inExportedTypeBlock = false;
+            continue;
+         }
+         else if (inExportedTypeBlock && outH != NULL) {
+            fputc('\n', outH);
+            continue;
          }
          fputc('\n', outC);
+         continue;
+      }
+
+      if (line.count == 0) {
          continue;
       }
 
@@ -1505,7 +1896,19 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
                targetOut = outH;
             }
             printIndent(targetOut, currentDepth - 1);
-            fprintf(targetOut, "}\n");
+            if (currentDepth == 1 && closingTypeName != NULL) {
+               fprintf(targetOut, "} %s;\n", closingTypeName);
+               free(closingTypeName);
+               closingTypeName = NULL;
+               closingNeedsSemi = false;
+            }
+            else if (currentDepth == 1 && closingNeedsSemi) {
+               fprintf(targetOut, "};\n");
+               closingNeedsSemi = false;
+            }
+            else {
+               fprintf(targetOut, "}\n");
+            }
          }
          currentDepth -= 1;
       }
@@ -1522,11 +1925,22 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
          pendingDocEnd = i;
       }
 
-      /// Handle 'import' lines at root level (emitted as #include in .c)
+      /// Consume 'prefix' at root level (already extracted by collectModuleInfo)
+      if (line.tokens[0].type == TOK_KW_PREFIX) {
+         pendingDocStart = -1;
+         pendingDocEnd = -1;
+         continue;
+      }
+
+      /// Handle 'import' lines at root level (forwarded to .e and emitted as #include in .c)
       if (line.tokens[0].type == TOK_KW_IMPORT) {
          if (line.depth != 0) {
             fprintf(stderr, "Line %d: 'import' is only allowed at the root level.\n", line.srcLine);
             exit(1);
+         }
+         if (outE != NULL) {
+            emitTokensRange((&line), outE, 0, line.count, false, info, false);
+            fprintf(outE, "\n");
          }
          pendingDocStart = -1;
          pendingDocEnd = -1;
@@ -1539,7 +1953,7 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
             for (int d = pendingDocStart; d <= pendingDocEnd; d++) {
                Line docLine = self->items[d];
                if (!docLine.isBlank) {
-                  emitTokensRange((&docLine), outH, 0, docLine.count, false);
+                  emitTokensRange((&docLine), outH, 0, docLine.count, false, info, false);
                   fputc('\n', outH);
                }
             }
@@ -1547,11 +1961,25 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
          pendingDocStart = -1;
          pendingDocEnd = -1;
 
-         emitExportHeaderAndInterface((&line), outH, outE);
+         emitExportHeaderAndInterface((&line), outH, outE, info);
+
+         if (line.count > 1 && isArcTypeKeywordToken(line.tokens[1])) {
+            if (line.opensBlock && line.count > 2 && line.tokens[2].type == TOK_WORD) {
+               Token nameTok = line.tokens[2];
+               closingTypeName = makePrefixedCString(info->modPrefix, nameTok.start, nameTok.length);
+               closingNeedsSemi = true;
+               inExportedTypeBlock = true;
+               currentDepth = 1;
+               explicitBraceStack[1] = false;
+            }
+            continue;
+         }
 
          if (line.count > 1 && isTypeKeywordToken(line.tokens[1])) {
             if (line.opensBlock) {
                inExportedTypeBlock = true;
+               currentDepth = 1;
+               explicitBraceStack[1] = line.explicitBrace;
             }
             if (outH != NULL) {
                continue;
@@ -1563,10 +1991,16 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
          pendingDocEnd = -1;
       }
 
-      /// Route closing '}' of a multi-line exported typedef/struct to .h
+      /// Route indented fields and closing '}' of an exported type block to .h and .e
       if (inExportedTypeBlock && outH != NULL) {
+         if (outE != NULL && (line.depth > 0 || line.tokens[0].type == TOK_RBRACE)) {
+            printIndent(outE, line.depth);
+            emitTokensRange((&line), outE, 0, line.count, false, info, false);
+            fprintf(outE, "\n");
+         }
+
          printIndent(outH, line.depth);
-         emitTokensRange((&line), outH, 0, line.count, true);
+         emitTokensRange((&line), outH, 0, line.count, true, info, true);
          if (line.opensBlock) {
             if (!line.explicitBrace) {
                fprintf(outH, " {");
@@ -1591,7 +2025,55 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
          continue;
       }
 
-      /// Emit #line directive when compiling directly to an executable
+      /// Handle non-exported root-level 'Type Foo' / 'Type Foo:' / 'Enum Foo:'
+      if (line.depth == 0 && !isRootExport && isArcTypeKeywordToken(line.tokens[0])) {
+         if (line.count < 2 || line.tokens[1].type != TOK_WORD) {
+            fprintf(stderr, "Line %d: Expected name after '%.*s'.\n", line.srcLine, line.tokens[0].length, line.tokens[0].start);
+            exit(1);
+         }
+         bool isEnum = sliceEquals(line.tokens[0].start, line.tokens[0].length, "Enum");
+         Token nameTok = line.tokens[1];
+         bool alreadyExportedOpaque = (info != NULL && hasExportedSymbol(info, nameTok.start, nameTok.length));
+
+         printIndent(outC, 0);
+         if (!line.opensBlock) {
+            if (isEnum) {
+               fprintf(outC, "typedef enum %.*s %.*s;\n", nameTok.length, nameTok.start, nameTok.length, nameTok.start);
+            }
+            else {
+               fprintf(outC, "typedef struct %.*s %.*s;\n", nameTok.length, nameTok.start, nameTok.length, nameTok.start);
+            }
+            continue;
+         }
+
+         if (alreadyExportedOpaque && info->modPrefix != NULL) {
+            char* prefixedName = makePrefixedCString(info->modPrefix, nameTok.start, nameTok.length);
+            if (isEnum) {
+               fprintf(outC, "enum %s {\n", prefixedName);
+            }
+            else {
+               fprintf(outC, "struct %s {\n", prefixedName);
+            }
+            free(prefixedName);
+            closingNeedsSemi = true;
+         }
+         else {
+            if (isEnum) {
+               fprintf(outC, "typedef enum %.*s {\n", nameTok.length, nameTok.start);
+            }
+            else {
+               fprintf(outC, "typedef struct %.*s {\n", nameTok.length, nameTok.start);
+            }
+            closingTypeName = makePlainCString(nameTok.start, nameTok.length);
+            closingNeedsSemi = true;
+         }
+
+         currentDepth = 1;
+         explicitBraceStack[1] = false;
+         continue;
+      }
+
+      /// Emit #line directive when compiling directly to an executable or --check
       if (emitLineDirectives && line.srcFile != NULL && line.srcFile[0] != '\0') {
          bool fileChanged = (lastEmittedFile == NULL || strcmp(line.srcFile, lastEmittedFile) != 0);
          if (fileChanged || line.srcLine != lastEmittedLine) {
@@ -1626,7 +2108,7 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
          fprintf(outC, "static ");
       }
 
-      emitTokensRange((&line), outC, emitStartIdx, line.count, true);
+      emitTokensRange((&line), outC, emitStartIdx, line.count, true, info, true);
 
       if (line.opensBlock) {
          if (!line.explicitBrace) {
@@ -1651,15 +2133,42 @@ static void emitModule(LineList* self, FILE* outC, FILE* outH, FILE* outE, const
    /// Close any remaining blocks at EOF
    while (currentDepth > 0) {
       if (!explicitBraceStack[currentDepth]) {
-         printIndent(outC, currentDepth - 1);
-         fprintf(outC, "}\n");
+         FILE* targetOut = outC;
+         if (inExportedTypeBlock && outH != NULL) {
+            targetOut = outH;
+         }
+         printIndent(targetOut, currentDepth - 1);
+         if (currentDepth == 1 && closingTypeName != NULL) {
+            fprintf(targetOut, "} %s;\n", closingTypeName);
+            free(closingTypeName);
+            closingTypeName = NULL;
+            closingNeedsSemi = false;
+         }
+         else if (currentDepth == 1 && closingNeedsSemi) {
+            fprintf(targetOut, "};\n");
+            closingNeedsSemi = false;
+         }
+         else {
+            fprintf(targetOut, "}\n");
+         }
       }
       currentDepth -= 1;
+   }
+
+   if (closingTypeName != NULL) {
+      free(closingTypeName);
+   }
+
+   if (outH != NULL && headerIncludeName != NULL) {
+      fprintf(outH, "\n#endif\n");
    }
 }
 
 static void emitC(LineList* self, FILE* out) {
-   emitModule(self, out, NULL, NULL, NULL, false);
+   ModuleInfo info = makeModuleInfo();
+   collectModuleInfo(self, &info);
+   emitModule(self, out, NULL, NULL, NULL, NULL, &info, false);
+   freeModuleInfo((&info));
 }
 
 static BuildGraph makeBuildGraph() {
@@ -1817,22 +2326,16 @@ static char* extractImportTargetFromLine(Line* line) {
    return NULL;
 }
 
-static bool hasAnyExports(LineList* self) {
-   for (int i = 0; i < self->count; i++) {
-      Line line = self->items[i];
-      if (!line.isBlank && line.depth == 0 && line.tokens[0].type == TOK_KW_EXPORT) {
-         return true;
-      }
-   }
-   return false;
-}
+static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const char* explicitCPath, bool emitLineDirectives, BuildGraph* graph, StringList* parentHeaderIncludes, ModuleInfo* consumerInfo);
 
-static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringList* headerIncludes) {
+static void parseInterfaceFile(const char* eFilePath, const char* outDir, bool emitLineDirectives, BuildGraph* graph, StringList* headerIncludes, ModuleInfo* consumerInfo) {
    char* raw = loadInFile(eFilePath);
    if (raw == NULL) {
       fprintf(stderr, "Failed to read interface file: %s\n", eFilePath);
       exit(1);
    }
+
+   char* ePrefix = getBaseStem(eFilePath);
 
    const char* cursor = raw;
    while (*cursor != '\0') {
@@ -1849,7 +2352,10 @@ static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringL
       while (pos < lineLen && (lineStart[pos] == ' ' || lineStart[pos] == '\t' || lineStart[pos] == '\r')) {
          pos += 1;
       }
-      if (pos >= lineLen || lineStart[pos] == '#') {
+      if (pos >= lineLen) {
+         continue;
+      }
+      if (lineStart[pos] == '#' || (lineLen - pos >= 2 && lineStart[pos] == '/' && lineStart[pos + 1] == '/')) {
          continue;
       }
 
@@ -1861,16 +2367,39 @@ static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringL
       int remLen = trimEnd - pos;
       const char* line = lineStart + pos;
 
-      if (remLen > 7 && memcmp(line, "header ", 7) == 0) {
+      if (remLen > 7 && memcmp(line, "prefix ", 7) == 0) {
          int argLen = remLen - 7;
-         char* hdr = malloc((size_t)(argLen + 1));
-         if (hdr == NULL) {
-            exit(1);
+         free(ePrefix);
+         ePrefix = makePlainCString(line + 7, argLen);
+      }
+      else if (remLen > 7 && memcmp(line, "header ", 7) == 0) {
+         int argLen = remLen - 7;
+         char* hdr = makePlainCString(line + 7, argLen);
+         if (headerIncludes != NULL) {
+            addUniqueCopy(headerIncludes, hdr);
          }
-         memcpy(hdr, line + 7, (size_t)argLen);
-         hdr[argLen] = '\0';
-         addUniqueCopy(headerIncludes, hdr);
          free(hdr);
+      }
+      else if (remLen > 7 && memcmp(line, "import ", 7) == 0) {
+         int argStart = 7;
+         int argLen = remLen - 7;
+         if (argLen >= 2 && line[argStart] == '"') {
+            argStart += 1;
+            argLen -= 2;
+         }
+         char* relTarget = makePlainCString(line + argStart, argLen);
+         char* resolvedSub = resolveImportTarget(eFilePath, relTarget);
+         free(relTarget);
+         if (resolvedSub != NULL) {
+            int subLen = (int)strlen(resolvedSub);
+            if (subLen > 2 && memcmp(resolvedSub + subLen - 2, ".e", 2) == 0) {
+               parseInterfaceFile(resolvedSub, outDir, emitLineDirectives, graph, headerIncludes, consumerInfo);
+            }
+            else {
+               compileModuleUnit(resolvedSub, outDir, NULL, emitLineDirectives, graph, headerIncludes, consumerInfo);
+            }
+            free(resolvedSub);
+         }
       }
       else if (remLen > 6 && memcmp(line, "cfile ", 6) == 0) {
          int argStart = 6;
@@ -1879,12 +2408,7 @@ static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringL
             argStart += 1;
             argLen -= 2;
          }
-         char* relC = malloc((size_t)(argLen + 1));
-         if (relC == NULL) {
-            exit(1);
-         }
-         memcpy(relC, line + argStart, (size_t)argLen);
-         relC[argLen] = '\0';
+         char* relC = makePlainCString(line + argStart, argLen);
          char* resolvedC = resolveRelativePath(eFilePath, relC);
          free(relC);
          addUniqueCopy((&graph->cFiles), resolvedC);
@@ -1897,12 +2421,7 @@ static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringL
             argStart += 1;
             argLen -= 2;
          }
-         char* relDir = malloc((size_t)(argLen + 1));
-         if (relDir == NULL) {
-            exit(1);
-         }
-         memcpy(relDir, line + argStart, (size_t)argLen);
-         relDir[argLen] = '\0';
+         char* relDir = makePlainCString(line + argStart, argLen);
          char* resolvedDir = resolveRelativePath(eFilePath, relDir);
          free(relDir);
          TextBuffer flag = makeTextBuffer();
@@ -1919,12 +2438,7 @@ static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringL
             argStart += 1;
             argLen -= 2;
          }
-         char* relDir = malloc((size_t)(argLen + 1));
-         if (relDir == NULL) {
-            exit(1);
-         }
-         memcpy(relDir, line + argStart, (size_t)argLen);
-         relDir[argLen] = '\0';
+         char* relDir = makePlainCString(line + argStart, argLen);
          char* resolvedDir = resolveRelativePath(eFilePath, relDir);
          free(relDir);
          TextBuffer flag = makeTextBuffer();
@@ -1936,21 +2450,23 @@ static void parseInterfaceFile(const char* eFilePath, BuildGraph* graph, StringL
       }
       else if (remLen > 5 && memcmp(line, "link ", 5) == 0) {
          int argLen = remLen - 5;
-         char* linkArg = malloc((size_t)(argLen + 1));
-         if (linkArg == NULL) {
-            exit(1);
-         }
-         memcpy(linkArg, line + 5, (size_t)argLen);
-         linkArg[argLen] = '\0';
+         char* linkArg = makePlainCString(line + 5, argLen);
          addUniqueCopy((&graph->ccFlags), linkArg);
          free(linkArg);
       }
    }
 
+   if (consumerInfo != NULL && ePrefix != NULL) {
+      addImportNamespace(consumerInfo, ePrefix, ePrefix);
+   }
+
+   if (ePrefix != NULL) {
+      free(ePrefix);
+   }
    free(raw);
 }
 
-static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const char* explicitCPath, bool emitLineDirectives, BuildGraph* graph, StringList* parentHeaderIncludes) {
+static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const char* explicitCPath, bool emitLineDirectives, BuildGraph* graph, StringList* parentHeaderIncludes, ModuleInfo* consumerInfo) {
    char* canonical = realpath(inputAcPath, NULL);
    if (canonical == NULL) {
       fprintf(stderr, "Failed to resolve file: %s\n", inputAcPath);
@@ -1958,19 +2474,15 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
    }
 
    char* stem = getBaseStem(canonical);
+   char* eFileName = buildWithSuffix(stem, ".e");
+   char* eOutPath = joinDirAndFile(outDir, eFileName);
 
    if (containsStr((&graph->visitedPaths), canonical)) {
-      if (parentHeaderIncludes != NULL) {
-         char* hdrFile = buildWithSuffix(stem, ".h");
-         char* quotedHdr = malloc(strlen(hdrFile) + 3);
-         if (quotedHdr == NULL) {
-            exit(1);
-         }
-         sprintf(quotedHdr, "\"%s\"", hdrFile);
-         addUniqueCopy(parentHeaderIncludes, quotedHdr);
-         free(quotedHdr);
-         free(hdrFile);
+      if (fileExists(eOutPath)) {
+         parseInterfaceFile(eOutPath, outDir, emitLineDirectives, graph, parentHeaderIncludes, consumerInfo);
       }
+      free(eOutPath);
+      free(eFileName);
       free(stem);
       free(canonical);
       return true;
@@ -1981,6 +2493,8 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
    char* bufferStart = loadWithBrings(canonical);
    if (bufferStart == NULL) {
       fprintf(stderr, "Failed to load file: %s\n", canonical);
+      free(eOutPath);
+      free(eFileName);
       free(stem);
       return false;
    }
@@ -1988,12 +2502,15 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
    LineList lines = tokenize(bufferStart);
    transform((&lines));
 
+   ModuleInfo modInfo = makeModuleInfo();
+   collectModuleInfo(&lines, &modInfo);
+
    StringList importedHeaders = makeStringList();
 
    /// Recursively process all 'import' statements first
    for (int i = 0; i < lines.count; i++) {
       Line line = lines.items[i];
-      if (line.isBlank || line.tokens[0].type != TOK_KW_IMPORT) {
+      if (line.isBlank || line.count == 0 || line.tokens[0].type != TOK_KW_IMPORT) {
          continue;
       }
       if (line.depth != 0) {
@@ -2017,14 +2534,17 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
 
       int targetLen = (int)strlen(resolvedTarget);
       if (targetLen > 2 && memcmp(resolvedTarget + targetLen - 2, ".e", 2) == 0) {
-         parseInterfaceFile(resolvedTarget, graph, &importedHeaders);
+         parseInterfaceFile(resolvedTarget, outDir, emitLineDirectives, graph, &importedHeaders, &modInfo);
       }
       else {
-         if (!compileModuleUnit(resolvedTarget, outDir, NULL, emitLineDirectives, graph, &importedHeaders)) {
+         if (!compileModuleUnit(resolvedTarget, outDir, NULL, emitLineDirectives, graph, &importedHeaders, &modInfo)) {
             free(resolvedTarget);
             freeAllStrings((&importedHeaders));
+            freeModuleInfo((&modInfo));
             freeAll((&lines));
             free(bufferStart);
+            free(eOutPath);
+            free(eFileName);
             free(stem);
             return false;
          }
@@ -2033,7 +2553,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
       free(resolvedTarget);
    }
 
-   /// Determine output paths for .c, .h, and .e
+   /// Determine output paths for .c and .h
    char* cOutPath = NULL;
    if (explicitCPath != NULL) {
       cOutPath = copyCString(explicitCPath);
@@ -2044,11 +2564,8 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
       free(cFileName);
    }
 
-   bool moduleHasExports = hasAnyExports((&lines));
    char* hFileName = buildWithSuffix(stem, ".h");
-   char* eFileName = buildWithSuffix(stem, ".e");
    char* hOutPath = joinDirAndFile(outDir, hFileName);
-   char* eOutPath = joinDirAndFile(outDir, eFileName);
 
    FILE* outC = fopen(cOutPath, "wb");
    if (outC == NULL) {
@@ -2059,6 +2576,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
       free(hFileName);
       free(eFileName);
       freeAllStrings((&importedHeaders));
+      freeModuleInfo((&modInfo));
       freeAll((&lines));
       free(bufferStart);
       free(stem);
@@ -2069,7 +2587,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
    FILE* outE = NULL;
    const char* selfHeaderInclude = NULL;
 
-   if (moduleHasExports || parentHeaderIncludes != NULL) {
+   if (modInfo.hasExports) {
       outH = fopen(hOutPath, "wb");
       if (outH == NULL) {
          perror(hOutPath);
@@ -2084,7 +2602,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
          exit(1);
       }
 
-      fprintf(outE, "# Generated by Arc-C\n");
+      fprintf(outE, "// Generated by Arc-C\n");
       fprintf(outE, "header \"%s\"\n", hFileName);
       selfHeaderInclude = hFileName;
    }
@@ -2096,7 +2614,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
       fputc('\n', outC);
    }
 
-   emitModule(&lines, outC, outH, outE, selfHeaderInclude, emitLineDirectives);
+   emitModule(&lines, outC, outH, outE, selfHeaderInclude, &importedHeaders, &modInfo, emitLineDirectives);
 
    fclose(outC);
    if (outH != NULL) {
@@ -2108,14 +2626,33 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
 
    addUniqueCopy((&graph->cFiles), cOutPath);
 
-   if (parentHeaderIncludes != NULL && outH != NULL) {
-      char* quotedHdr = malloc(strlen(hFileName) + 3);
-      if (quotedHdr == NULL) {
-         exit(1);
+
+   bool ok = !modInfo.hadError;
+   if (!ok) {
+      remove(cOutPath);
+      if (outH != NULL) {
+         remove(hOutPath);
       }
-      sprintf(quotedHdr, "\"%s\"", hFileName);
-      addUniqueCopy(parentHeaderIncludes, quotedHdr);
-      free(quotedHdr);
+      if (outE != NULL) {
+         remove(eOutPath);
+      }
+   }
+   else {
+      addUniqueCopy((&graph->cFiles), cOutPath);
+
+      if (consumerInfo != NULL && modInfo.modPrefix != NULL) {
+         addImportNamespace(consumerInfo, modInfo.modPrefix, modInfo.modPrefix);
+      }
+
+      if (parentHeaderIncludes != NULL && outH != NULL) {
+         char* quotedHdr = malloc(strlen(hFileName) + 3);
+         if (quotedHdr == NULL) {
+            exit(1);
+         }
+         sprintf(quotedHdr, "\"%s\"", hFileName);
+         addUniqueCopy(parentHeaderIncludes, quotedHdr);
+         free(quotedHdr);
+      }
    }
 
    free(cOutPath);
@@ -2124,6 +2661,7 @@ static bool compileModuleUnit(const char* inputAcPath, const char* outDir, const
    free(hFileName);
    free(eFileName);
    freeAllStrings((&importedHeaders));
+   freeModuleInfo((&modInfo));
    freeAll((&lines));
    free(bufferStart);
    free(stem);
@@ -2562,7 +3100,7 @@ int main(int argc, char** argv) {
       }
 
       char* tempCPath = joinDirAndFile(tmpDir, "arcc_check.tmp.c");
-      if (!compileModuleUnit(checkTarget, tmpDir, tempCPath, true, &graph, NULL)) {
+      if (!compileModuleUnit(checkTarget, tmpDir, tempCPath, true, &graph, NULL, NULL)) {
          remove(tempCPath);
          free(tempCPath);
          free(inputDir);
@@ -2603,7 +3141,7 @@ int main(int argc, char** argv) {
          free(incFlag.data);
       }
 
-      bool ok = compileModuleUnit(inputPath, outDir, targetCPath, false, &graph, NULL);
+      bool ok = compileModuleUnit(inputPath, outDir, targetCPath, false, &graph, NULL, NULL);
 
       free(outDir);
       if (ownedCPath != NULL) {
@@ -2630,7 +3168,7 @@ int main(int argc, char** argv) {
    char* tempCPath = buildTempPath(outputPath, ".arcc.tmp.c");
    char* tempObjPath = buildTempPath(outputPath, ".arcc.tmp.obj");
 
-   if (!compileModuleUnit(inputPath, outDir, tempCPath, true, &graph, NULL)) {
+   if (!compileModuleUnit(inputPath, outDir, tempCPath, true, &graph, NULL, NULL)) {
       free(outDir);
       free(tempCPath);
       free(tempObjPath);
@@ -2649,10 +3187,6 @@ int main(int argc, char** argv) {
    free(tempObjPath);
    freeGraph((&graph));
    free(extraFlags);
-
-   if (true) {
-      int foo = 0;
-   }
 
    if (ccStatus != 0) {
       return 1;
